@@ -1915,7 +1915,7 @@ describe("Agent", () => {
     jest.useFakeTimers();
     mockPlanner.getCurrentUser.mockRejectedValue(
       new Error(
-        "Planner request to '/api/users/session' failed with status 403",
+        "Planner request to '/api/users/me' failed with status 403",
       ),
     );
 
