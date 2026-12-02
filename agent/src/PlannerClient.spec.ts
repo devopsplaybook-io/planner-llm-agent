@@ -51,15 +51,11 @@ describe("PlannerClient", () => {
     process.env = originalEnv;
   });
 
-  it("should return the current user from the Planner session", async () => {
+  it("should return the current user from the Planner identity endpoint", async () => {
     fetchMock.mockResolvedValue(
       new Response(
-        JSON.stringify({
-          success: true,
-          token: "jwt-token",
-          user: { id: "user-1", name: "Didier", role: "admin" },
-        }),
-        { status: 201 },
+        JSON.stringify({ user: { id: "user-1", name: "Didier", role: "admin" } }),
+        { status: 200 },
       ),
     );
 
@@ -68,11 +64,38 @@ describe("PlannerClient", () => {
 
     expect(user).toEqual({ id: "user-1", name: "Didier" });
     expect(fetchMock).toHaveBeenCalledWith(
-      "http://planner.test:8080/api/users/session",
+      "http://planner.test:8080/api/users/me",
       expect.objectContaining({
-        method: "POST",
+        method: "GET",
         headers: expect.objectContaining({ "x-api-key": "test-api-key" }),
       }),
+    );
+  });
+
+  it("should fall back to the session endpoint when the Planner has no /me route", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "Not Found" }), { status: 404 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ success: true, user: { id: "user-1", name: "Didier" } }),
+          { status: 201 },
+        ),
+      );
+
+    const client = new PlannerClient(config, {
+      attempts: 1,
+      baseDelayMs: 0,
+      maxDelayMs: 0,
+    });
+    await expect(client.getCurrentUser()).resolves.toEqual({
+      id: "user-1",
+      name: "Didier",
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://planner.test:8080/api/users/session",
+      expect.objectContaining({ method: "POST" }),
     );
   });
 
@@ -85,8 +108,10 @@ describe("PlannerClient", () => {
 
     const client = new PlannerClient(config);
     await expect(client.getCurrentUser()).rejects.toThrow(
-      "Planner request to '/api/users/session' failed with status 403",
+      "Planner request to '/api/users/me' failed with status 403",
     );
+    // A rejected credential must not be retried through the legacy endpoint
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("should list only tasks assigned to the given user", async () => {
@@ -734,7 +759,7 @@ describe("PlannerClient", () => {
 
     const client = new PlannerClient(config);
     await expect(client.getCurrentUser()).rejects.toThrow(
-      "Failed to reach Planner at 'http://planner.test:8080/api/users/session'",
+      "Failed to reach Planner at 'http://planner.test:8080/api/users/me'",
     );
   });
 
@@ -897,8 +922,8 @@ describe("PlannerClient", () => {
     const noRetry = { attempts: 1, baseDelayMs: 0, maxDelayMs: 0 };
 
     const userResponse = (id: string, name: string): Response =>
-      new Response(JSON.stringify({ success: true, user: { id, name } }), {
-        status: 201,
+      new Response(JSON.stringify({ user: { id, name, role: "agent" } }), {
+        status: 200,
       });
 
     const projectsResponse = (name: string): Response =>
@@ -1063,7 +1088,7 @@ describe("PlannerClient", () => {
 
     it("shares the per-poll reference fetches within the TTL", async () => {
       fetchMock.mockImplementation(async (url: string) =>
-        String(url).endsWith("/api/users/session")
+        String(url).endsWith("/api/users/me")
           ? userResponse("user-1", "Didier")
           : projectsResponse("Project A"),
       );

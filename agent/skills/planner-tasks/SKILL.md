@@ -28,7 +28,7 @@ All endpoints are relative to `$PLANNER_URL` and require the `x-api-key` header.
 
 | Method | Endpoint | Body | Response |
 | --- | --- | --- | --- |
-| `POST` | `/api/users/session` | — | `{success, token, user: {id, name, role}}` — the agent's identity; `token` is a JWT (not needed for further calls, `x-api-key` is enough) |
+| `GET` | `/api/users/me` | — | `{user: {id, name, role}}` — the agent's identity. Works with the `x-api-key` header; `POST /api/users/session` no longer accepts an API key (Planner 0.116.0+) |
 | `GET` | `/api/tasks` | query: `projectId`, `projectIds` (comma-separated), `q` (case-insensitive substring over title and description), `labels` (comma-separated, AND), `assigneeUserId`, `doneSince` (date, e.g. `2026-09-14`), `fields` (comma-separated sparse fieldsets), `limit`, `offset` | array of **full** task objects (same shape as below) |
 | `GET` | `/api/tasks/:id` | — | full task object: `id, projectId, title, status, description, priority, dueDate, checklist, assignees: [{userId, userName}], comments: [{id, text, userId, userName, dateCreated, dateUpdated}], attachments, labels, dependencies: [{taskId, title?, status?}], dateCreated, dateUpdated` |
 | `POST` | `/api/tasks` | `{projectId, title, description?, status?, priority?, dueDate?, assignees?: [userId], labels?, checklist?, dependencies?: [taskId]}` | `201` with the created task |
@@ -50,7 +50,7 @@ Project create/update is admin-only; the agent user has role `user` — never at
 
 ```bash
 PLANNER_AUTH="x-api-key: $PLANNER_API_KEY"
-curl -s -X POST -H "$PLANNER_AUTH" "$PLANNER_URL/api/users/session" | jq '.user'
+curl -s -H "$PLANNER_AUTH" "$PLANNER_URL/api/users/me" | jq '.user'
 cat /etc/planner/llm-agent.yaml
 ```
 
@@ -72,7 +72,7 @@ Beyond the API, each task also exists locally: read `$DATA_DIR/tasks/<taskId>-Ag
 ```bash
 # Resolve ids first (to assign a human instead of the agent, resolve their id with GET /api/users/picker)
 PROJECT_ID=$(curl -s -H "$PLANNER_AUTH" "$PLANNER_URL/api/projects" | jq -r '.[] | select(.name=="<project>") | .id')
-AGENT_ID=$(curl -s -X POST -H "$PLANNER_AUTH" "$PLANNER_URL/api/users/session" | jq -r '.user.id')
+AGENT_ID=$(curl -s -H "$PLANNER_AUTH" "$PLANNER_URL/api/users/me" | jq -r '.user.id')
 
 curl -s -X POST -H "$PLANNER_AUTH" -H "Content-Type: application/json" \
   -d "{\"projectId\":\"$PROJECT_ID\",\"title\":\"<title>\",\"description\":\"<description>\",\"status\":\"<status>\",\"assignees\":[\"$AGENT_ID\"]}" \
@@ -88,7 +88,7 @@ Defaults when fields are omitted: status `To Do`, priority `medium`, and **assig
 To hand work to a future agent run (e.g. a `Plan` run creating the `Doing` follow-up):
 
 1. Read `/etc/planner/llm-agent.yaml` and pick the action whose `status_start` matches the work to trigger (e.g. `Doing`).
-2. Resolve the project id (`GET /api/projects`, match by `name`) and the agent's own userId (`POST /api/users/session`).
+2. Resolve the project id (`GET /api/projects`, match by `name`) and the agent's own userId (`GET /api/users/me`).
 3. Create the task in that project with `status` = the action's `status_start`, `dependencies: [<id of the task triggering the creation>]` and the **assignees of the task triggering the creation** (unless the task or a comment states otherwise). The agent picks a task up on its next poll only when **project + start status + assignee** all match one of its actions — for agent pickup the triggering task must therefore list the agent's userId. For an action with `trigger: comments` (conversational mode), the agent additionally picks the task up only when it has zero comments or its last comment was not authored by the agent: the agent answers by posting a summary comment and never changes the task status, so a new user comment re-triggers a run while a conversation waiting for the user stays untouched (retry after a failure = comment again; resume after an abort = move the task back to the start status and comment again).
 4. **Sequence multiple follow-ups with dependencies**: chain them — the first follow-up depends on the task triggering the creation, the next one on the previous follow-up — instead of queuing them in parallel. The agent only implements a task whose dependencies are all `Done`; a blocked task is deferred (reason `dependency:<taskId>`, no status change, no error comment) and picked up automatically once the dependencies complete.
 5. Write a **self-contained description** — the next run has no memory of this conversation. Include: the goal, the repository (and local clone path if one exists), the plan (or a reference to the plan comment on the current task), constraints, and acceptance criteria. An optional `agent-model: <model>` line overrides the model for that run.

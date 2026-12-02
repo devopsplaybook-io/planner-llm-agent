@@ -76,7 +76,7 @@ curl -s -X POST -H "$PLANNER_AUTH" -H "Content-Type: application/json" \
   "$PLANNER_URL/api/task-templates" | jq '{id, title, scheduleCron}'
 ```
 
-Resolve human assignee ids with `GET /api/users/picker` first (see the planner-projects skill); the agent's own id comes from `POST /api/users/session`.
+Resolve human assignee ids with `GET /api/users/picker` first (see the planner-projects skill); the agent's own id comes from `GET /api/users/me`.
 
 ### Create an instance on demand
 

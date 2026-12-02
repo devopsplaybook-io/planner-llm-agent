@@ -195,13 +195,29 @@ export class PlannerClient {
     return inFlight;
   }
 
+  // Identity of the agent, resolved from its API key. Planner >= 0.117.0
+  // answers the read-only GET /api/users/me without minting a token; the
+  // POST /api/users/session fallback only succeeds on older servers (it
+  // stopped accepting an API key in 0.116.0) and is kept for the upgrade
+  // window. Both responses nest the user under `user`.
   private async fetchCurrentUser(): Promise<PlannerUser> {
     const span = OTelTracer().startSpan("planner-client.get-current-user");
     try {
-      const body = await this.request("/api/users/session", "POST", span);
+      let body: PlannerTaskJson;
+      try {
+        body = await this.request("/api/users/me", "GET", span);
+      } catch (error) {
+        if (
+          !(error instanceof PlannerRequestError) ||
+          (error.status !== 404 && error.status !== 405)
+        ) {
+          throw error;
+        }
+        body = await this.request("/api/users/session", "POST", span);
+      }
       const user = body?.user;
       if (!user?.id || !user?.name) {
-        throw new Error("Planner session response is missing user information");
+        throw new Error("Planner identity response is missing user information");
       }
       return { id: user.id as string, name: user.name as string };
     } catch (error) {
