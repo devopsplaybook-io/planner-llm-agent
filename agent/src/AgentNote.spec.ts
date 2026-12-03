@@ -2,7 +2,7 @@ import * as fse from "fs-extra";
 import * as os from "os";
 import * as path from "path";
 import { AgentActionsConfig } from "./AgentActions";
-import { AgentNote, AgentSchedulingSnapshot } from "./AgentNote";
+import { AgentNote, AgentSchedulingSnapshot, AGENT_NOTE_MARKER } from "./AgentNote";
 import { Config } from "./Config";
 import { invalidateSkillsCache } from "./CoreSkills";
 import { PlannerClient, PlannerProject } from "./PlannerClient";
@@ -108,7 +108,7 @@ describe("AgentNote", () => {
       expect(planner.createNote).toHaveBeenCalledWith(
         "p1",
         "Planner LLM Agent: test-agent",
-        "# About\n\nGenerated content.",
+        `${AGENT_NOTE_MARKER}\n\n# About\n\nGenerated content.`,
       );
       expect(planner.updateNote).not.toHaveBeenCalled();
       expect(qoder.runPrompt).toHaveBeenCalledTimes(1);
@@ -143,20 +143,20 @@ describe("AgentNote", () => {
 
       expect(planner.updateNote).toHaveBeenCalledWith(
         "n1",
-        "new content",
+        `${AGENT_NOTE_MARKER}\n\nnew content`,
         "Planner LLM Agent: test-agent",
       );
       expect(planner.createNote).not.toHaveBeenCalled();
     });
 
-    it("should adopt a note created with the previous plain agent name title", async () => {
+    it("should adopt a marked note created with the previous plain agent name title", async () => {
       planner.listProjects.mockResolvedValue([project]);
       planner.listNotes.mockResolvedValue([
         {
           id: "n1",
           projectId: "p1",
           title: "test-agent",
-          description: "old content",
+          description: `${AGENT_NOTE_MARKER}\n\nold content`,
         },
       ]);
       qoder.runPrompt.mockResolvedValue("new content");
@@ -165,10 +165,33 @@ describe("AgentNote", () => {
 
       expect(planner.updateNote).toHaveBeenCalledWith(
         "n1",
-        "new content",
+        `${AGENT_NOTE_MARKER}\n\nnew content`,
         "Planner LLM Agent: test-agent",
       );
       expect(planner.createNote).not.toHaveBeenCalled();
+    });
+
+    it("should leave an unmarked human note with the plain agent name intact and create the canonical note", async () => {
+      planner.listProjects.mockResolvedValue([project]);
+      planner.listNotes.mockResolvedValue([
+        {
+          id: "n1",
+          projectId: "p1",
+          title: "test-agent",
+          description: "A human wrote this note.",
+        },
+      ]);
+      qoder.runPrompt.mockResolvedValue("new content");
+      planner.createNote.mockResolvedValue({ id: "n2" });
+
+      await agentNote.update();
+
+      expect(planner.updateNote).not.toHaveBeenCalled();
+      expect(planner.createNote).toHaveBeenCalledWith(
+        "p1",
+        "Planner LLM Agent: test-agent",
+        `${AGENT_NOTE_MARKER}\n\nnew content`,
+      );
     });
 
     it("should resolve the configured project by id", async () => {
@@ -244,9 +267,18 @@ describe("AgentNote", () => {
 
     it("should include the agent facts in the generation prompt", async () => {
       const agentConfigDir = path.join(config.DATA_DIR, "agent-config");
-      await fse.ensureDir(agentConfigDir);
-      await fse.writeFile(path.join(agentConfigDir, "git-workflow"), "");
-      await fse.writeFile(path.join(agentConfigDir, "planner-usage"), "");
+      await fse.outputFile(
+        path.join(agentConfigDir, "git-workflow", "SKILL.md"),
+        ["---", "name: git-workflow", "description: Git workflow.", "---"].join(
+          "\n",
+        ),
+      );
+      await fse.outputFile(
+        path.join(agentConfigDir, "planner-usage", "SKILL.md"),
+        ["---", "name: planner-usage", "description: Planner usage.", "---"].join(
+          "\n",
+        ),
+      );
       await fse.writeFile(path.join(agentConfigDir, ".hidden"), "");
 
       const tasksDir = path.join(config.DATA_DIR, "tasks");
@@ -304,8 +336,12 @@ describe("AgentNote", () => {
         ].join("\n"),
       );
       const agentConfigDir = path.join(config.DATA_DIR, "agent-config");
-      await fse.ensureDir(agentConfigDir);
-      await fse.writeFile(path.join(agentConfigDir, "git-workflow"), "");
+      await fse.outputFile(
+        path.join(agentConfigDir, "git-workflow", "SKILL.md"),
+        ["---", "name: git-workflow", "description: Git workflow.", "---"].join(
+          "\n",
+        ),
+      );
 
       planner.listProjects.mockResolvedValue([project]);
       planner.listNotes.mockResolvedValue([]);
@@ -316,6 +352,46 @@ describe("AgentNote", () => {
 
       const prompt = qoder.runPrompt.mock.calls[0][0] as string;
       expect(prompt).toContain("Skills available: git-workflow, planner-tasks");
+    });
+
+    it("should report only skill directories as skills in the facts", async () => {
+      await fse.outputFile(
+        path.join(config.CORE_SKILLS_PATH, "core-skill", "SKILL.md"),
+        ["---", "name: core-skill", "description: Core skill.", "---"].join(
+          "\n",
+        ),
+      );
+      const agentConfigDir = path.join(config.DATA_DIR, "agent-config");
+      await fse.outputFile(
+        path.join(agentConfigDir, "real-skill", "SKILL.md"),
+        [
+          "---",
+          "name: real-skill",
+          "description: A real synced skill.",
+          "---",
+        ].join("\n"),
+      );
+      // Neither a loose file, a hidden entry nor a resource folder without a
+      // SKILL.md is a skill.
+      await fse.writeFile(path.join(agentConfigDir, "loose-file"), "");
+      await fse.writeFile(path.join(agentConfigDir, ".hidden"), "");
+      await fse.outputFile(
+        path.join(agentConfigDir, "resources", "README.md"),
+        "no skill here",
+      );
+
+      planner.listProjects.mockResolvedValue([project]);
+      planner.listNotes.mockResolvedValue([]);
+      qoder.runPrompt.mockResolvedValue("content");
+      planner.createNote.mockResolvedValue({ id: "n1" });
+
+      await agentNote.update();
+
+      const prompt = qoder.runPrompt.mock.calls[0][0] as string;
+      expect(prompt).toContain("Skills available: core-skill, real-skill");
+      expect(prompt).not.toContain("loose-file");
+      expect(prompt).not.toContain(".hidden");
+      expect(prompt).not.toContain("resources");
     });
   });
 

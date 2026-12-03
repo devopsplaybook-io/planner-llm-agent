@@ -4,6 +4,17 @@ import * as path from "path";
 import { Config, PLAIN_HTTP_WARNING, githubTokenEnvName } from "./Config";
 import { clearConfigEnvironment } from "../jest.setup";
 
+// Share one mock function object between the spec and Config: fs-extra is a
+// CommonJS module, so a jest module factory is more reliable than spying on
+// the namespace import. The default implementation delegates to the real
+// readJson; individual tests override it with mockImplementationOnce.
+jest.mock("fs-extra", () => {
+  const actual = jest.requireActual("fs-extra");
+  return { ...actual, readJson: jest.fn(actual.readJson) };
+});
+
+const readJsonMock = fs.readJson as unknown as jest.Mock;
+
 describe("Config", () => {
   const originalEnv = process.env;
 
@@ -113,6 +124,39 @@ describe("Config", () => {
       await config.reload();
       expect(config.AGENT_NAME).toBe("env-agent");
       expect(config.TASK_POLLING_INTERVAL).toBe(120);
+
+      await fs.remove(tmpDir);
+    });
+
+    it("should apply the latest file content when a reload arrives mid-flight", async () => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-config-"));
+      const configFile = path.join(tmpDir, "config.json");
+      await fs.writeJson(configFile, { AGENT_NAME: "newest" });
+      process.env.CONFIG_FILE = configFile;
+      readJsonMock.mockClear();
+
+      const config = new Config();
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      // The first (in-flight) read is slow and yields a stale snapshot.
+      readJsonMock.mockImplementationOnce(async () => {
+        await gate;
+        return { AGENT_NAME: "stale" };
+      });
+
+      const first = config.reload();
+      // The second reload runs while the first read is gated: it requests
+      // exactly one more pass instead of applying the stale snapshot.
+      const second = config.reload();
+      releaseGate();
+      await second;
+
+      expect(config.AGENT_NAME).toBe("newest");
+      await first;
+      // The pending pass re-read the file: two reads in total.
+      expect(readJsonMock).toHaveBeenCalledTimes(2);
 
       await fs.remove(tmpDir);
     });

@@ -8,6 +8,7 @@ import {
   listAgentSkills,
 } from "./AgentConfigRepository";
 import { Config } from "./Config";
+import { invalidateSkillsCache } from "./CoreSkills";
 
 jest.mock("./OTelContext", () => ({
   OTelTracer: jest.fn(() => ({
@@ -30,7 +31,14 @@ jest.mock("child_process", () => ({
   execFile: jest.fn(),
 }));
 
+// Spy on the cache invalidation only: the other CoreSkills helpers stay real.
+jest.mock("./CoreSkills", () => ({
+  ...jest.requireActual("./CoreSkills"),
+  invalidateSkillsCache: jest.fn(),
+}));
+
 const mockExecFile = execFile as unknown as jest.Mock;
+const mockInvalidateSkillsCache = invalidateSkillsCache as jest.Mock;
 
 const REPOSITORY = "https://github.com/acme/agent-config.git";
 const OLD_REPOSITORY = "https://github.com/acme/old-config.git";
@@ -62,6 +70,7 @@ describe("AgentConfigRepository", () => {
     config = new Config();
     config.DATA_DIR = dataDir;
     mockExecFile.mockReset();
+    mockInvalidateSkillsCache.mockClear();
     repository = new AgentConfigRepository(config);
   });
 
@@ -223,6 +232,83 @@ describe("AgentConfigRepository", () => {
     await expect(repository.sync()).rejects.toThrow(
       /Agent config repository sync failed/,
     );
+  });
+
+  describe("skills cache invalidation", () => {
+    const NEW_REPOSITORY = "https://github.com/acme/new-config.git";
+
+    async function prepareExistingClone(
+      handler: (args: string[]) => string | Error,
+    ): Promise<void> {
+      config.AGENT_CONFIG_REPOSITORY = REPOSITORY;
+      await fse.ensureDir(path.join(targetDir(), ".git"));
+      mockCli((_command, args) =>
+        args[0] === "remote" ? REPOSITORY : handler(args),
+      );
+    }
+
+    it("does not invalidate again when the synced revision is unchanged", async () => {
+      let revision = "abc1234";
+      await prepareExistingClone((args) =>
+        args[0] === "rev-parse" ? revision : "",
+      );
+
+      await repository.sync();
+      // The first successful sync has no recorded identity: it invalidates.
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(1);
+
+      await repository.sync();
+      // Same repository, branch, folder and revision: the cache is kept.
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(1);
+
+      revision = "def5678";
+      await repository.sync();
+      // A changed revision invalidates.
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(2);
+    });
+
+    it("invalidates when the repository changes at the same revision", async () => {
+      await prepareExistingClone((args) =>
+        args[0] === "rev-parse" ? "abc1234" : "",
+      );
+      await repository.sync();
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(1);
+
+      config.AGENT_CONFIG_REPOSITORY = NEW_REPOSITORY;
+      await repository.sync();
+
+      // The stale clone reported the old URL and was re-cloned; the identity
+      // changed even though the revision is the same.
+      expect(
+        gitCalls().some((call) => call[1][0] === "clone"),
+      ).toBe(true);
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(2);
+    });
+
+    it("invalidates on failure and again on the next successful sync", async () => {
+      let failFetch = false;
+      await prepareExistingClone((args) => {
+        if (args[0] === "fetch" && failFetch) {
+          return new Error("network down");
+        }
+        return args[0] === "rev-parse" ? "abc1234" : "";
+      });
+
+      await repository.sync();
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(1);
+
+      failFetch = true;
+      await expect(repository.sync()).rejects.toThrow(
+        /Agent config repository sync failed/,
+      );
+      // A failed sync may leave a partially updated tree: it invalidates.
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(2);
+
+      failFetch = false;
+      await repository.sync();
+      // The failure reset the identity, so the next success invalidates too.
+      expect(mockInvalidateSkillsCache).toHaveBeenCalledTimes(3);
+    });
   });
 
   describe("listAgentSkills", () => {
