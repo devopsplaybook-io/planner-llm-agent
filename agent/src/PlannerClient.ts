@@ -335,7 +335,11 @@ export class PlannerClient {
   public async getTask(taskId: string): Promise<PlannerTask> {
     const span = OTelTracer().startSpan("planner-client.get-task");
     try {
-      const body = await this.request(`/api/tasks/${taskId}`, "GET", span);
+      const body = await this.request(
+        `/api/tasks/${encodeURIComponent(taskId)}`,
+        "GET",
+        span,
+      );
       if (!body?.id) {
         throw new Error("Planner task response is missing the task id");
       }
@@ -351,9 +355,14 @@ export class PlannerClient {
   public async addTaskComment(taskId: string, text: string): Promise<void> {
     const span = OTelTracer().startSpan("planner-client.add-task-comment");
     try {
-      await this.request(`/api/tasks/${taskId}/comments`, "POST", span, {
-        text: text,
-      });
+      await this.request(
+        `/api/tasks/${encodeURIComponent(taskId)}/comments`,
+        "POST",
+        span,
+        {
+          text: text,
+        },
+      );
     } catch (error) {
       span.recordException(error as Error);
       throw error;
@@ -365,9 +374,14 @@ export class PlannerClient {
   public async updateTaskStatus(taskId: string, status: string): Promise<void> {
     const span = OTelTracer().startSpan("planner-client.update-task-status");
     try {
-      await this.request(`/api/tasks/${taskId}`, "PUT", span, {
-        status: status,
-      });
+      await this.request(
+        `/api/tasks/${encodeURIComponent(taskId)}`,
+        "PUT",
+        span,
+        {
+          status: status,
+        },
+      );
     } catch (error) {
       span.recordException(error as Error);
       throw error;
@@ -387,7 +401,7 @@ export class PlannerClient {
     const span = OTelTracer().startSpan("planner-client.mutate-task-labels");
     try {
       const body = await this.request(
-        `/api/tasks/${taskId}/labels`,
+        `/api/tasks/${encodeURIComponent(taskId)}/labels`,
         "PATCH",
         span,
         mutation,
@@ -419,9 +433,14 @@ export class PlannerClient {
   ): Promise<void> {
     const span = OTelTracer().startSpan("planner-client.update-task-labels");
     try {
-      await this.request(`/api/tasks/${taskId}/labels`, "POST", span, {
-        labels: labels,
-      });
+      await this.request(
+        `/api/tasks/${encodeURIComponent(taskId)}/labels`,
+        "POST",
+        span,
+        {
+          labels: labels,
+        },
+      );
     } catch (error) {
       span.recordException(error as Error);
       throw error;
@@ -438,7 +457,9 @@ export class PlannerClient {
       "planner-client.download-task-attachment",
     );
     try {
-      const path = `/api/tasks/${taskId}/attachments/${attachmentId}`;
+      const path = `/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(
+        attachmentId,
+      )}`;
       // The initial fetch is idempotent: a transient failure is retried
       // before the (much larger) body is read.
       const response = await this.fetchResponse(path, "GET", span);
@@ -628,7 +649,12 @@ export class PlannerClient {
       if (title !== undefined) {
         body.title = title;
       }
-      await this.request(`/api/notes/${noteId}`, "PUT", span, body);
+      await this.request(
+        `/api/notes/${encodeURIComponent(noteId)}`,
+        "PUT",
+        span,
+        body,
+      );
     } catch (error) {
       span.recordException(error as Error);
       throw error;
@@ -644,8 +670,18 @@ export class PlannerClient {
     body?: unknown,
   ): Promise<PlannerTaskJson> {
     const response = await this.fetchResponse(path, method, span, body);
+    // A 204 or an empty success body is a valid write result: return an empty
+    // object so body-agnostic callers resolve; callers that need a structured
+    // body keep checking it and raising their own errors.
+    if (response.status === 204) {
+      return {};
+    }
+    const text = await response.text();
+    if (text.trim() === "") {
+      return {};
+    }
     try {
-      return await response.json();
+      return JSON.parse(text);
     } catch (error) {
       throw new Error(
         `Planner request to '${path}' returned an invalid JSON response`,

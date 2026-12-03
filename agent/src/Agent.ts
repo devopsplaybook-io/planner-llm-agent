@@ -1882,9 +1882,9 @@ export class Agent {
     const runningLabel = this.runningLabel();
     const user = await this.planner.getCurrentUser();
     this.agentUserId = user.id;
-    const tasks = await this.planner.listAssignedTasks(user, undefined, [
-      runningLabel,
-    ]);
+    const tasks = this.filterTasksWithValidIds(
+      await this.planner.listAssignedTasks(user, undefined, [runningLabel]),
+    );
     let cleared = 0;
     for (const task of tasks) {
       if (this.processingTasks.has(task.id)) {
