@@ -5,6 +5,9 @@ import {
   PLANNER_REFERENCE_TTL_MS,
 } from "./PlannerClient";
 import { Config } from "./Config";
+import * as fse from "fs-extra";
+import * as os from "os";
+import * as path from "path";
 
 jest.mock("./OTelContext", () => ({
   OTelLogger: jest.fn(() => ({
@@ -34,8 +37,12 @@ describe("PlannerClient", () => {
   const originalFetch = globalThis.fetch;
   let config: Config;
   let fetchMock: jest.Mock;
+  let tmpDir: string;
 
-  beforeEach(() => {
+  const destPath = (name = "attachment.bin"): string =>
+    path.join(tmpDir, name);
+
+  beforeEach(async () => {
     delete process.env.PLANNER_URL;
     delete process.env.PLANNER_API_KEY;
     config = new Config();
@@ -44,11 +51,14 @@ describe("PlannerClient", () => {
 
     fetchMock = jest.fn();
     globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    tmpDir = await fse.mkdtemp(path.join(os.tmpdir(), "planner-attachment-"));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     globalThis.fetch = originalFetch;
     process.env = originalEnv;
+    await fse.remove(tmpDir);
   });
 
   it("should return the current user from the Planner identity endpoint", async () => {
@@ -523,15 +533,20 @@ describe("PlannerClient", () => {
     );
   });
 
-  it("should download a task attachment", async () => {
+  it("should stream a task attachment to the destination file", async () => {
     fetchMock.mockResolvedValue(
       new Response(Buffer.from("file-content"), { status: 200 }),
     );
 
     const client = new PlannerClient(config);
-    const data = await client.downloadTaskAttachment("task-1", "attachment-1");
+    const dest = destPath();
+    await client.downloadTaskAttachmentToFile(
+      "task-1",
+      "attachment-1",
+      dest,
+    );
 
-    expect(data.toString()).toBe("file-content");
+    expect(await fse.readFile(dest, "utf8")).toBe("file-content");
     expect(fetchMock).toHaveBeenCalledWith(
       "http://planner.test:8080/api/tasks/task-1/attachments/attachment-1",
       expect.objectContaining({
@@ -539,6 +554,8 @@ describe("PlannerClient", () => {
         headers: expect.objectContaining({ "x-api-key": "test-api-key" }),
       }),
     );
+    // Only the destination remains: no temp file is left behind.
+    expect(await fse.readdir(tmpDir)).toEqual(["attachment.bin"]);
   });
 
   it("should throw a clear error when an attachment download fails", async () => {
@@ -547,11 +564,14 @@ describe("PlannerClient", () => {
     );
 
     const client = new PlannerClient(config);
+    const dest = destPath();
     await expect(
-      client.downloadTaskAttachment("task-1", "attachment-1"),
+      client.downloadTaskAttachmentToFile("task-1", "attachment-1", dest),
     ).rejects.toThrow(
       "Planner request to '/api/tasks/task-1/attachments/attachment-1' failed with status 404",
     );
+    expect(await fse.pathExists(dest)).toBe(false);
+    expect(await fse.readdir(tmpDir)).toEqual([]);
   });
 
   it("should reject an attachment declared above the size cap without reading the body", async () => {
@@ -572,12 +592,16 @@ describe("PlannerClient", () => {
     );
 
     const client = new PlannerClient(config);
+    const dest = destPath();
     await expect(
-      client.downloadTaskAttachment("task-1", "attachment-1"),
+      client.downloadTaskAttachmentToFile("task-1", "attachment-1", dest),
     ).rejects.toMatchObject({ limit: 10, size: 100 });
     // The declared size is enough to reject: the body is not consumed (a
     // ReadableStream may pull once eagerly into its internal queue).
     expect(pull.mock.calls.length).toBeLessThanOrEqual(1);
+    // The rejection happens before any file exists.
+    expect(await fse.pathExists(dest)).toBe(false);
+    expect(await fse.readdir(tmpDir)).toEqual([]);
   });
 
   it("should abort a chunked attachment body above the size cap", async () => {
@@ -600,12 +624,16 @@ describe("PlannerClient", () => {
     fetchMock.mockResolvedValue(new Response(body, { status: 200 }));
 
     const client = new PlannerClient(config);
+    const dest = destPath();
     await expect(
-      client.downloadTaskAttachment("task-1", "attachment-1"),
+      client.downloadTaskAttachmentToFile("task-1", "attachment-1", dest),
     ).rejects.toBeInstanceOf(AttachmentTooLargeError);
     // The reader stopped pulling after the cap was crossed.
     expect(chunk).toBeLessThan(5);
     expect(cancel).toHaveBeenCalledTimes(1);
+    // The destination is untouched and the partial temp file is gone.
+    expect(await fse.pathExists(dest)).toBe(false);
+    expect(await fse.readdir(tmpDir)).toEqual([]);
   });
 
   it("should enforce the size cap when the response has no content-length", async () => {
@@ -620,9 +648,50 @@ describe("PlannerClient", () => {
     fetchMock.mockResolvedValue(new Response(body, { status: 200 }));
 
     const client = new PlannerClient(config);
+    const dest = destPath();
     await expect(
-      client.downloadTaskAttachment("task-1", "attachment-1"),
+      client.downloadTaskAttachmentToFile("task-1", "attachment-1", dest),
     ).rejects.toBeInstanceOf(AttachmentTooLargeError);
+    expect(await fse.pathExists(dest)).toBe(false);
+    expect(await fse.readdir(tmpDir)).toEqual([]);
+  });
+
+  it("should remove the partial temp file when the body stream errors", async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.error(new Error("stream boom"));
+      },
+    });
+    fetchMock.mockResolvedValue(new Response(body, { status: 200 }));
+
+    const client = new PlannerClient(config);
+    const dest = destPath();
+    await expect(
+      client.downloadTaskAttachmentToFile("task-1", "attachment-1", dest),
+    ).rejects.toThrow("stream boom");
+    expect(await fse.pathExists(dest)).toBe(false);
+    expect(await fse.readdir(tmpDir)).toEqual([]);
+  });
+
+  it("should read the size cap at call time so a hot reload applies", async () => {
+    const client = new PlannerClient(config);
+
+    config.TASK_ATTACHMENT_MAX_BYTES = 10;
+    fetchMock.mockResolvedValueOnce(
+      new Response(Buffer.alloc(20, 1), { status: 200 }),
+    );
+    await expect(
+      client.downloadTaskAttachmentToFile("task-1", "attachment-1", destPath("a.bin")),
+    ).rejects.toBeInstanceOf(AttachmentTooLargeError);
+
+    config.TASK_ATTACHMENT_MAX_BYTES = 100;
+    fetchMock.mockResolvedValueOnce(
+      new Response(Buffer.alloc(20, 1), { status: 200 }),
+    );
+    const dest = destPath("b.bin");
+    await client.downloadTaskAttachmentToFile("task-1", "attachment-1", dest);
+    expect((await fse.stat(dest)).size).toBe(20);
   });
 
   it("should accept an oversized attachment when the cap is disabled", async () => {
@@ -632,8 +701,13 @@ describe("PlannerClient", () => {
     fetchMock.mockResolvedValue(new Response(payload, { status: 200 }));
 
     const client = new PlannerClient(config);
-    const data = await client.downloadTaskAttachment("task-1", "attachment-1");
-    expect(data.length).toBe(payload.length);
+    const dest = destPath();
+    await client.downloadTaskAttachmentToFile(
+      "task-1",
+      "attachment-1",
+      dest,
+    );
+    expect((await fse.stat(dest)).size).toBe(payload.length);
   });
 
   it("should add a comment to a task", async () => {
@@ -1236,9 +1310,10 @@ describe("PlannerClient", () => {
       );
 
     const client = new PlannerClient(config, retryOptions);
-    const data = await client.downloadTaskAttachment("task-1", "attachment-1");
+    const dest = destPath();
+    await client.downloadTaskAttachmentToFile("task-1", "attachment-1", dest);
 
-    expect(data.toString()).toBe("file-content");
+    expect(await fse.readFile(dest, "utf8")).toBe("file-content");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -1269,9 +1344,10 @@ describe("PlannerClient", () => {
       );
 
       const client = new PlannerClient(config);
-      const data = await client.downloadTaskAttachment(hostileId, hostileId);
+      const dest = destPath();
+      await client.downloadTaskAttachmentToFile(hostileId, hostileId, dest);
 
-      expect(data.toString()).toBe("file-content");
+      expect(await fse.readFile(dest, "utf8")).toBe("file-content");
       expect(fetchMock).toHaveBeenCalledWith(
         `http://planner.test:8080/api/tasks/${encodedId}/attachments/${encodedId}`,
         expect.objectContaining({ method: "GET" }),

@@ -2238,11 +2238,11 @@ export class Agent {
         continue;
       }
       try {
-        const data = await this.planner.downloadTaskAttachment(
+        await this.planner.downloadTaskAttachmentToFile(
           task.id,
           attachment.id,
+          filePath,
         );
-        await fse.writeFile(filePath, data);
         entries.set(attachment.id, {
           id: attachment.id,
           dateCreated: attachment.dateCreated,

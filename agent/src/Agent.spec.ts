@@ -95,7 +95,17 @@ const mockPlanner = {
   updateTaskStatus: jest.fn(),
   mutateTaskLabels: jest.fn(),
   updateTaskLabels: jest.fn(),
-  downloadTaskAttachment: jest.fn(),
+  downloadTaskAttachmentToFile: jest.fn(),
+};
+// The agent streams each attachment straight to the destination path, so the
+// mock writes the file the agent expects instead of returning a buffer.
+const mockAttachmentDownload = (content: string | Buffer): void => {
+  mockPlanner.downloadTaskAttachmentToFile.mockImplementation(
+    async (_taskId: string, _attachmentId: string, destPath: string) => {
+      await fse.ensureDir(path.dirname(destPath));
+      await fse.writeFile(destPath, content);
+    },
+  );
 };
 const mockQoder = {
   checkAuthentication: jest.fn(),
@@ -344,7 +354,7 @@ describe("Agent", () => {
       mockPlanner.updateTaskStatus,
       mockPlanner.mutateTaskLabels,
       mockPlanner.updateTaskLabels,
-      mockPlanner.downloadTaskAttachment,
+      mockPlanner.downloadTaskAttachmentToFile,
       mockQoder.checkAuthentication,
       mockQoder.prepare,
       mockQoder.performTask,
@@ -1960,21 +1970,13 @@ describe("Agent", () => {
         ],
       },
     ]);
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(Buffer.from("image"));
+    mockAttachmentDownload("image");
     mockQoder.performTask.mockResolvedValue("Feature implemented");
 
     const agent = createAgent();
     agent.start();
     await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
 
-    expect(mockPlanner.downloadTaskAttachment).toHaveBeenCalledWith(
-      TASK_1,
-      "attachment-1",
-    );
-    const notesFile = path.join(dataDir, "tasks", `${TASK_1}-Agent.md`);
-    const content = await fse.readFile(notesFile, "utf8");
-    expect(content).toContain("## Attachments");
-    expect(content).toContain("screenshot.png");
     const attachmentFile = path.join(
       dataDir,
       "tasks",
@@ -1982,8 +1984,20 @@ describe("Agent", () => {
       "attachments",
       "screenshot.png",
     );
+    expect(mockPlanner.downloadTaskAttachmentToFile).toHaveBeenCalledWith(
+      TASK_1,
+      "attachment-1",
+      attachmentFile,
+    );
+    const notesFile = path.join(dataDir, "tasks", `${TASK_1}-Agent.md`);
+    const content = await fse.readFile(notesFile, "utf8");
+    expect(content).toContain("## Attachments");
+    expect(content).toContain("screenshot.png");
     expect(await fse.pathExists(attachmentFile)).toBe(true);
     expect(await fse.readFile(attachmentFile)).toEqual(Buffer.from("image"));
+    // No temp file is left behind in the attachments directory.
+    const attachmentEntries = await fse.readdir(path.dirname(attachmentFile));
+    expect(attachmentEntries.filter((name) => name.endsWith(".tmp"))).toEqual([]);
     agent.stop();
   });
 
@@ -2022,7 +2036,7 @@ describe("Agent", () => {
         ],
       },
     ]);
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(Buffer.from("image"));
+    mockAttachmentDownload("image");
     mockQoder.performTask.mockResolvedValue("Feature implemented");
 
     const agent = createAgent();
@@ -2141,7 +2155,7 @@ describe("Agent", () => {
         attachments: [attachmentFixture()],
       },
     ]);
-    mockPlanner.downloadTaskAttachment.mockRejectedValue(
+    mockPlanner.downloadTaskAttachmentToFile.mockRejectedValue(
       new AttachmentTooLargeError(1024, 2048),
     );
     mockQoder.performTask.mockResolvedValue("Feature implemented");
@@ -2174,12 +2188,12 @@ describe("Agent", () => {
     const writer = agent as unknown as NotesWriter;
     const task = notesTask([attachmentFixture()]);
     const notesFile = writer.getTaskNotesFile(task.id);
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(Buffer.from("v1"));
+    mockAttachmentDownload("v1");
 
     await writer.writeTaskNotes(task, notesFile, null);
     await writer.writeTaskNotes(task, notesFile, null);
 
-    expect(mockPlanner.downloadTaskAttachment).toHaveBeenCalledTimes(1);
+    expect(mockPlanner.downloadTaskAttachmentToFile).toHaveBeenCalledTimes(1);
     const attachmentsDir = path.join(dataDir, "tasks", TASK_1, "attachments");
     const manifest = await fse.readJson(
       path.join(attachmentsDir, "attachments.json"),
@@ -2204,14 +2218,14 @@ describe("Agent", () => {
     const agent = createAgent();
     const writer = agent as unknown as NotesWriter;
     const notesFile = writer.getTaskNotesFile(TASK_1);
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(Buffer.from("v1"));
+    mockAttachmentDownload("v1");
     await writer.writeTaskNotes(
       notesTask([attachmentFixture()]),
       notesFile,
       null,
     );
 
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(Buffer.from("v2"));
+    mockAttachmentDownload("v2");
     await writer.writeTaskNotes(
       notesTask([
         attachmentFixture({ dateCreated: "2026-09-03T00:00:00.000Z" }),
@@ -2220,7 +2234,7 @@ describe("Agent", () => {
       null,
     );
 
-    expect(mockPlanner.downloadTaskAttachment).toHaveBeenCalledTimes(2);
+    expect(mockPlanner.downloadTaskAttachmentToFile).toHaveBeenCalledTimes(2);
     const attachmentFile = path.join(
       dataDir,
       "tasks",
@@ -2236,9 +2250,7 @@ describe("Agent", () => {
     const writer = agent as unknown as NotesWriter;
     const notesFile = writer.getTaskNotesFile(TASK_1);
     const attachmentsDir = path.join(dataDir, "tasks", TASK_1, "attachments");
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(
-      Buffer.from("old image"),
-    );
+    mockAttachmentDownload("old image");
     await writer.writeTaskNotes(
       notesTask([attachmentFixture()]),
       notesFile,
@@ -2248,9 +2260,7 @@ describe("Agent", () => {
       await fse.pathExists(path.join(attachmentsDir, "screenshot.png")),
     ).toBe(true);
 
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(
-      Buffer.from("new image"),
-    );
+    mockAttachmentDownload("new image");
     await writer.writeTaskNotes(
       notesTask([
         attachmentFixture({ id: "attachment-2", fileName: "new.png" }),
@@ -2278,7 +2288,7 @@ describe("Agent", () => {
     const writer = agent as unknown as NotesWriter;
     const notesFile = writer.getTaskNotesFile(TASK_1);
     const attachmentsDir = path.join(dataDir, "tasks", TASK_1, "attachments");
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(Buffer.from("data"));
+    mockAttachmentDownload("data");
     await writer.writeTaskNotes(
       notesTask([attachmentFixture()]),
       notesFile,
@@ -2305,7 +2315,7 @@ describe("Agent", () => {
       path.join(attachmentsDir, "attachments.json"),
       "{not json",
     );
-    mockPlanner.downloadTaskAttachment.mockResolvedValue(Buffer.from("data"));
+    mockAttachmentDownload("data");
 
     await writer.writeTaskNotes(
       notesTask([attachmentFixture()]),
@@ -2326,9 +2336,7 @@ describe("Agent", () => {
     const agent = createAgent();
     const writer = agent as unknown as NotesWriter;
     const notesFile = writer.getTaskNotesFile(TASK_1);
-    mockPlanner.downloadTaskAttachment.mockImplementation(async () =>
-      Buffer.from("data"),
-    );
+    mockAttachmentDownload("data");
 
     await Promise.all([
       writer.writeTaskNotes(notesTask([attachmentFixture()]), notesFile, null),

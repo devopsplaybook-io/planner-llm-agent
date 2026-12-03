@@ -1,4 +1,9 @@
 import { StandardTracer } from "@devopsplaybook.io/otel-utils";
+import { randomUUID } from "crypto";
+import * as fse from "fs-extra";
+import { open, type FileHandle } from "fs/promises";
+import * as path from "path";
+import { withFileWriteLock } from "./AtomicFile";
 import { Config } from "./Config";
 import { OTelTracer } from "./OTelContext";
 
@@ -449,20 +454,27 @@ export class PlannerClient {
     }
   }
 
-  public async downloadTaskAttachment(
+  // Streams a task attachment straight to `destPath`: the body is never
+  // buffered whole in memory. The write goes through a unique temp file
+  // renamed atomically into place, so a concurrent reader sees either the
+  // previous complete file or the new one, and a failed download never
+  // touches the destination. The size cap applies to both declared and
+  // chunked bodies; a partial temp file is always removed.
+  public async downloadTaskAttachmentToFile(
     taskId: string,
     attachmentId: string,
-  ): Promise<Buffer> {
+    destPath: string,
+  ): Promise<void> {
     const span = OTelTracer().startSpan(
       "planner-client.download-task-attachment",
     );
     try {
-      const path = `/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(
+      const endpoint = `/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(
         attachmentId,
       )}`;
       // The initial fetch is idempotent: a transient failure is retried
       // before the (much larger) body is read.
-      const response = await this.fetchResponse(path, "GET", span);
+      const response = await this.fetchResponse(endpoint, "GET", span);
       // Read the cap at call time so a hot-reloaded value applies; 0 (or an
       // invalid value) disables it.
       const configuredLimit = this.config.TASK_ATTACHMENT_MAX_BYTES;
@@ -478,46 +490,83 @@ export class PlannerClient {
         await response.body?.cancel().catch(() => undefined);
         throw new AttachmentTooLargeError(limit, declared);
       }
-      const body = response.body;
-      if (body === null) {
-        const buffer = Buffer.from(await response.arrayBuffer());
-        if (limit > 0 && buffer.length > limit) {
-          throw new AttachmentTooLargeError(limit, buffer.length);
-        }
-        return buffer;
-      }
-      const reader = body.getReader();
-      const chunks: Buffer[] = [];
-      let total = 0;
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) {
-            break;
-          }
-          total += value.byteLength;
-          if (limit > 0 && total > limit) {
-            // Stop pulling the stream: the memory stays bounded even for a
-            // chunked response without a content-length header.
-            await reader.cancel().catch(() => undefined);
-            throw new AttachmentTooLargeError(limit, total);
-          }
-          chunks.push(Buffer.from(value));
-        }
-      } finally {
+      // Serialise concurrent writers of the same destination: the lock is
+      // process-local, which is enough for one agent process per identity.
+      await withFileWriteLock(destPath, async () => {
+        await fse.ensureDir(path.dirname(destPath));
+        const tempFile = `${destPath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
         try {
-          reader.releaseLock();
-        } catch {
-          // A reader with a pending read cannot release; the stream is
-          // already cancelled or finished in that case.
+          const handle = await open(tempFile, "w");
+          try {
+            await this.copyAttachmentBody(response.body, handle, limit);
+          } finally {
+            // Close before the temp file may be renamed or removed.
+            await handle.close().catch(() => undefined);
+          }
+          await fse.rename(tempFile, destPath);
+        } finally {
+          // A failed download or rename leaves the temp file behind: remove
+          // it (a successful rename already moved it away).
+          await fse.remove(tempFile).catch(() => undefined);
         }
-      }
-      return Buffer.concat(chunks);
+      });
     } catch (error) {
       span.recordException(error as Error);
       throw error;
     } finally {
       span.end();
+    }
+  }
+
+  // Copies a response body to an open file handle one chunk at a time,
+  // enforcing the size cap incrementally. Memory holds at most one chunk.
+  private async copyAttachmentBody(
+    body: ReadableStream<Uint8Array> | null,
+    handle: FileHandle,
+    limit: number,
+  ): Promise<void> {
+    if (body === null) {
+      // No payload: the destination stays a 0-byte file.
+      return;
+    }
+    const reader = body.getReader();
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        total += value.byteLength;
+        if (limit > 0 && total > limit) {
+          // Stop pulling the stream: the memory stays bounded even for a
+          // chunked response without a content-length header.
+          await reader.cancel().catch(() => undefined);
+          throw new AttachmentTooLargeError(limit, total);
+        }
+        await this.writeAll(handle, Buffer.from(value));
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // A reader with a pending read cannot release; the stream is already
+        // cancelled or finished in that case.
+      }
+    }
+  }
+
+  // Writes the whole buffer, awaiting each write for backpressure and
+  // handling a partial write.
+  private async writeAll(handle: FileHandle, data: Buffer): Promise<void> {
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesWritten } = await handle.write(
+        data,
+        offset,
+        data.length - offset,
+      );
+      offset += bytesWritten;
     }
   }
 
