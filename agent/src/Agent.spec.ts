@@ -5815,6 +5815,66 @@ describe("Agent", () => {
     agent.stop();
   });
 
+  it("should skip non-canonical task ids during running-label reconciliation", async () => {
+    jest.useFakeTimers();
+    const INVALID_TASK_ID = "../../etc/passwd";
+    const tasks = [
+      {
+        id: TASK_STALE,
+        title: "Stale task",
+        status: "Done",
+        description: "",
+        comments: [],
+        attachments: [],
+        labels: ["agent:running"],
+      },
+      {
+        id: INVALID_TASK_ID,
+        title: "Hostile task",
+        status: "Done",
+        description: "",
+        comments: [],
+        attachments: [],
+        labels: ["agent:running"],
+      },
+    ];
+    mockPlanner.listAssignedTasks.mockImplementation(
+      async (_user, _projectIds, labels?: string[]) =>
+        labels ? tasks.map((task) => ({ ...task })) : [],
+    );
+    mockPlanner.mutateTaskLabels.mockResolvedValue({
+      labels: [],
+      changed: true,
+    });
+
+    const agent = createAgent();
+    agent.start();
+    await jest.advanceTimersByTimeAsync(60000);
+
+    // The hostile id never reaches the label mutation.
+    expect(mockPlanner.mutateTaskLabels).toHaveBeenCalledWith(TASK_STALE, {
+      add: [],
+      remove: ["agent:running"],
+      quiet: true,
+    });
+    expect(mockPlanner.mutateTaskLabels).not.toHaveBeenCalledWith(
+      INVALID_TASK_ID,
+      expect.anything(),
+    );
+    // The invalid task is excluded from the count.
+    expect(console.log).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "Running label reconciliation: cleared 'agent:running' on 1 of 1 task(s)",
+      ),
+    );
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `with an invalid id '${INVALID_TASK_ID}' returned by Planner`,
+      ),
+    );
+    agent.stop();
+  });
+
   it("should not reconcile the running labels when labels are disabled", async () => {
     jest.useFakeTimers();
     config.TASK_LABELS = false;

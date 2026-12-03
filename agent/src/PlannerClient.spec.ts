@@ -1241,4 +1241,99 @@ describe("PlannerClient", () => {
     expect(data.toString()).toBe("file-content");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  describe("path segment encoding", () => {
+    const hostileId = "../a b/%";
+    const encodedId = "..%2Fa%20b%2F%25";
+
+    it("encodes the task id in the get-task path", async () => {
+      fetchMock.mockResolvedValue(
+        new Response(
+          JSON.stringify({ id: hostileId, title: "Minimal", status: "To Do" }),
+          { status: 200 },
+        ),
+      );
+
+      const client = new PlannerClient(config);
+      await client.getTask(hostileId);
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        `http://planner.test:8080/api/tasks/${encodedId}`,
+        expect.objectContaining({ method: "GET" }),
+      );
+    });
+
+    it("encodes both the task and attachment ids in the download path", async () => {
+      fetchMock.mockResolvedValue(
+        new Response(Buffer.from("file-content"), { status: 200 }),
+      );
+
+      const client = new PlannerClient(config);
+      const data = await client.downloadTaskAttachment(hostileId, hostileId);
+
+      expect(data.toString()).toBe("file-content");
+      expect(fetchMock).toHaveBeenCalledWith(
+        `http://planner.test:8080/api/tasks/${encodedId}/attachments/${encodedId}`,
+        expect.objectContaining({ method: "GET" }),
+      );
+    });
+
+    it("encodes the note id in the update-note path", async () => {
+      fetchMock.mockResolvedValue(new Response(JSON.stringify({}), { status: 200 }));
+
+      const client = new PlannerClient(config);
+      await client.updateNote(hostileId, "updated content");
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        `http://planner.test:8080/api/notes/${encodedId}`,
+        expect.objectContaining({ method: "PUT" }),
+      );
+    });
+  });
+
+  describe("empty success bodies", () => {
+    const client = (): PlannerClient => new PlannerClient(config);
+
+    it("accepts a 204 from a comment write", async () => {
+      fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+      await expect(
+        client().addTaskComment("task-1", "summary"),
+      ).resolves.toBeUndefined();
+    });
+
+    it("accepts an empty 200 from a status write", async () => {
+      fetchMock.mockResolvedValue(new Response("", { status: 200 }));
+
+      await expect(
+        client().updateTaskStatus("task-1", "Done"),
+      ).resolves.toBeUndefined();
+    });
+
+    it("accepts a 204 from a label replace write", async () => {
+      fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+      await expect(
+        client().updateTaskLabels("task-1", ["agent:running"]),
+      ).resolves.toBeUndefined();
+    });
+
+    it("accepts a whitespace-only 200 from a note update", async () => {
+      fetchMock.mockResolvedValue(new Response("  \n ", { status: 200 }));
+
+      await expect(
+        client().updateNote("note-1", "updated content"),
+      ).resolves.toBeUndefined();
+    });
+
+    it("still rejects a non-empty invalid JSON body", async () => {
+      fetchMock.mockResolvedValue(
+        new Response("not json", { status: 200 }),
+      );
+
+      await expect(client().addTaskComment("task-1", "summary")).rejects.toThrow(
+        "Planner request to '/api/tasks/task-1/comments' returned an invalid JSON response",
+      );
+    });
+  });
 });
