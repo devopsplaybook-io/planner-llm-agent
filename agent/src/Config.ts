@@ -201,7 +201,34 @@ export class Config {
     this.OPENTELEMETRY_COLLECT_AUTHORIZATION_HEADER = "";
   }
 
-  public async reload(): Promise<void> {
+  // Single-flight reload: a config change arriving while a reload is in
+  // flight requests exactly one more pass that re-reads the file, and every
+  // caller shares the same promise. A slow read therefore can never apply a
+  // stale snapshot after a newer one, and a caller (the file watcher) only
+  // resolves after the final pass, so the timers are re-armed with the
+  // newest configuration.
+  private reloadInFlight: Promise<void> | null = null;
+  private reloadPending = false;
+
+  public reload(): Promise<void> {
+    if (this.reloadInFlight !== null) {
+      this.reloadPending = true;
+      return this.reloadInFlight;
+    }
+    this.reloadInFlight = (async () => {
+      try {
+        do {
+          this.reloadPending = false;
+          await this.reloadOnce();
+        } while (this.reloadPending);
+      } finally {
+        this.reloadInFlight = null;
+      }
+    })();
+    return this.reloadInFlight;
+  }
+
+  private async reloadOnce(): Promise<void> {
     let config: Record<string, unknown> = {};
     if (await fs.pathExists(this.CONFIG_FILE)) {
       config = await fs.readJson(this.CONFIG_FILE);

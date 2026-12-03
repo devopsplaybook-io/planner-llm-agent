@@ -109,6 +109,9 @@ export async function listAgentSkills(config: Config): Promise<AgentSkill[]> {
 export class AgentConfigRepository {
   private config: Config;
   private syncing = false;
+  // Identity of the last successful sync (repository, branch, folder and
+  // revision): the skills cache is invalidated only when it changes.
+  private lastSyncedIdentity: string | null = null;
 
   constructor(config: Config) {
     this.config = config;
@@ -133,6 +136,10 @@ export class AgentConfigRepository {
     }
     const span = OTelTracer().startSpan("agent-config-repository.sync");
     this.syncing = true;
+    // Whether the cached skills listing must be rebuilt after this sync; the
+    // success path narrows it to a changed identity, the failure path keeps
+    // it set (a failed fetch/checkout may have partially changed the tree).
+    let invalidate = true;
     try {
       const repository = this.config.AGENT_CONFIG_REPOSITORY.trim();
       const branch = this.config.AGENT_CONFIG_BRANCH.trim() || "main";
@@ -160,6 +167,9 @@ export class AgentConfigRepository {
       const revision = (
         await this.git(["rev-parse", "--short", "HEAD"], targetDir)
       ).stdout.trim();
+      const identity = [repository, branch, folder, revision].join("\n");
+      invalidate = identity !== this.lastSyncedIdentity;
+      this.lastSyncedIdentity = identity;
       const contentPath = getAgentConfigContentPath(this.config);
       logger.info(
         `Agent config repository synced at revision ${revision} (${contentPath})`,
@@ -167,6 +177,9 @@ export class AgentConfigRepository {
       return contentPath;
     } catch (error) {
       span.recordException(error as Error);
+      // A failed sync may leave a partially updated tree: forget the
+      // identity so the next successful sync invalidates unconditionally.
+      this.lastSyncedIdentity = null;
       throw new Error(
         `Agent config repository sync failed:\n${extractErrorDetail(error as ExecFileError)}`,
         { cause: error },
@@ -174,10 +187,12 @@ export class AgentConfigRepository {
     } finally {
       this.syncing = false;
       span.end();
-      // The synced content may have changed (including a partially applied
-      // fetch/checkout after a failure): the cached skills listing must be
-      // rebuilt on the next prompt.
-      invalidateSkillsCache();
+      // The synced content changed only when the identity (repository,
+      // branch, folder, revision) changed or the sync failed: an unchanged
+      // periodic refresh keeps the cached skills listing.
+      if (invalidate) {
+        invalidateSkillsCache();
+      }
     }
   }
 
