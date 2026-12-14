@@ -1,6 +1,6 @@
 {
   "name": "agent",
-  "version": "0.47.0",
+  "version": "0.47.1",
   "description": "LLM agent that connects to a Planner instance and executes assigned tasks",
   "author": "",
   "license": "MIT",
@@ -14,19 +14,19 @@
     "dev": "tsx watch ./src/App.ts"
   },
   "dependencies": {
-    "@devopsplaybook.io/otel-utils": "^1.14.2",
+    "@devopsplaybook.io/otel-utils": "^1.17.2",
     "fs-extra": "^11.4.1",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@swc/core": "^1.16.22",
+    "@swc/core": "^1.16.30",
     "@swc/jest": "^0.2.39",
     "@types/fs-extra": "^11.0.4",
     "@types/jest": "^30.0.0",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "jest": "^30.5.2",
-    "oxlint": "^1.93.0",
-    "tsx": "^4.23.15",
+    "oxlint": "^1.98.0",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   }
 }

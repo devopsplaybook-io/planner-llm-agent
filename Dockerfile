@@ -45,7 +45,7 @@ RUN apt-get update && \
 
 # NodeJS (official tarball: version pinned, checksum verified against the
 # SHASUMS256.txt of the same versioned directory)
-ARG NODE_VERSION=26.13.1
+ARG NODE_VERSION=26.15.0
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
       amd64) NODE_ARCH=x64 ;; \
@@ -72,7 +72,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o 
 
 # Kubernetes CLI (version pinned, checksum verified against the vendor
 # .sha256 published next to the binary)
-ARG KUBECTL_VERSION=v1.37.2
+ARG KUBECTL_VERSION=v1.37.4
 RUN ARCH=$(dpkg --print-architecture) && \
     curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl && \
     curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl.sha256" -o /tmp/kubectl.sha256 && \
@@ -81,7 +81,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
     rm -f /tmp/kubectl.sha256
 
 # Helm CLI (version pinned for reproducible builds, checksum verified)
-ARG HELM_VERSION=v4.3.2
+ARG HELM_VERSION=v4.3.3
 RUN ARCH=$(dpkg --print-architecture) && \
     curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz" -o /tmp/helm.tar.gz && \
     curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz.sha256sum" -o /tmp/helm.tar.gz.sha256sum && \
@@ -92,10 +92,10 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # yq (version pinned, SHA-256 pinned per architecture from the SHA-256 column
 # of the vendor checksums file:
-# https://github.com/mikefarah/yq/releases/download/v4.54.3/checksums)
-ARG YQ_VERSION=v4.54.3
-ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
-ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+# https://github.com/mikefarah/yq/releases/download/v4.55.1/checksums)
+ARG YQ_VERSION=v4.55.1
+ARG YQ_SHA256_AMD64=6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
+ARG YQ_SHA256_ARM64=69d0349df0e6b6bcedc7261d4672c09169505fbbbce277e4a20dcec8ee7580e9
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
       amd64) YQ_SHA256=${YQ_SHA256_AMD64} ;; \
@@ -108,9 +108,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # Go (version pinned, SHA-256 pinned per architecture from
 # https://go.dev/dl/?mode=json&include=all)
-ARG GO_VERSION=1.27.4
-ARG GO_SHA256_AMD64=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
-ARG GO_SHA256_ARM64=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+ARG GO_VERSION=1.27.5
+ARG GO_SHA256_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+ARG GO_SHA256_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
       amd64) GO_SHA256=${GO_SHA256_AMD64} ;; \
@@ -126,7 +126,7 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 # Rust (rustup-init from the pinned release archive, vendor .sha256 verified;
 # toolchain pinned for reproducible builds)
 ARG RUSTUP_VERSION=1.29.3
-ARG RUST_TOOLCHAIN=1.100.0
+ARG RUST_TOOLCHAIN=1.100.1
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:${PATH}"
@@ -146,11 +146,11 @@ RUN RUSTUP_ARCH=$(case "$(dpkg --print-architecture)" in \
 # default, the others are selected with AGENT_CLI: claude-code, copilot-cli,
 # codex, gemini-cli)
 RUN npm install -g \
-      @qoder-ai/qodercli@1.1.89 \
-      @anthropic-ai/claude-code@2.1.325 \
-      @github/copilot@1.0.112 \
-      @openai/codex@0.169.0 \
-      @google/gemini-cli@0.68.0
+      @qoder-ai/qodercli@1.1.112 \
+      @anthropic-ai/claude-code@2.1.347 \
+      @github/copilot@1.0.126 \
+      @openai/codex@0.177.4 \
+      @google/gemini-cli@0.73.0
 
 # Verify all tools are available
 RUN node --version && npm --version && git --version && gh --version && \
