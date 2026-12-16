@@ -501,7 +501,9 @@ describe("GitEnvironment", () => {
       "KEYGRIP0123456789ABCDEF0123456789ABCDEF",
     ]);
     expect(writtenInput(presetIndex)).toBe("secret-passphrase");
-    expect(mockExecFile.mock.calls[presetIndex][2].env).toBeUndefined();
+    const presetEnv = mockExecFile.mock.calls[presetIndex][2].env;
+    expect(presetEnv).toEqual(expect.any(Object));
+    expect(Object.values(presetEnv)).not.toContain("secret-passphrase");
   });
 
   it("rejects a non-armored GPG key", async () => {

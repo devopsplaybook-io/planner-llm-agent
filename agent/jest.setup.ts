@@ -16,6 +16,7 @@ const ENV_VARIABLE_PREFIXES = [
   "GH_TOKEN",
   "GIT_",
   "OPENTELEMETRY_",
+  "NOTIFICATIONS_",
 ];
 
 const ENV_VARIABLE_NAMES = [

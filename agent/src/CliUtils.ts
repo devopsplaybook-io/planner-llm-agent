@@ -30,6 +30,45 @@ export interface RunCliOptions extends ExecFileOptionsWithStringEncoding {
 // process group, so a SIGTERM-trapping CLI can still shut down cleanly.
 export const PROCESS_GROUP_KILL_GRACE_MS = 10000;
 
+// Environment variable prefixes stripped from every child process: the
+// agent's own live observability configuration (collector endpoints and
+// authorization header) and the notifications credentials it never uses
+// must not leak into task CLIs, shells, git/gh or test runs.
+export const CHILD_ENV_STRIPPED_PREFIXES = [
+  "OPENTELEMETRY_",
+  "NOTIFICATIONS_",
+];
+
+/**
+ * Builds the environment handed to a spawned child process: a copy of the
+ * parent environment (or the provided base) without the agent-only variable
+ * prefixes. The parent process.env is left untouched so the agent keeps its
+ * own OpenTelemetry configuration.
+ */
+export function buildChildEnv(
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined) {
+      continue;
+    }
+    const upper = key.toUpperCase();
+    if (CHILD_ENV_STRIPPED_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+      continue;
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
+function resolveChildEnv(provided?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (provided === undefined) {
+    return buildChildEnv();
+  }
+  return { ...buildChildEnv(), ...buildChildEnv(provided) };
+}
+
 /**
  * Error rejecting an aborted CLI run (user-requested abort through an
  * AbortSignal). Carrying a dedicated name lets the callers tell an abort
@@ -116,6 +155,7 @@ export function runCli(
   delete execOptions.input;
   const abortSignal = execOptions.abortSignal;
   delete execOptions.abortSignal;
+  execOptions.env = resolveChildEnv(options.env);
   return new Promise((resolve, reject) => {
     let aborted = false;
     const child = execFile(command, args, execOptions, (error, stdout, stderr) => {
@@ -211,6 +251,7 @@ function runCliWithProcessGroupKill(
     delete execOptions.input;
     const abortSignal = execOptions.abortSignal;
     delete execOptions.abortSignal;
+    execOptions.env = resolveChildEnv(options.env);
     // 'detached' is accepted by execFile at runtime (the options are
     // forwarded to spawn) but is missing from its TypeScript overloads.
     // The callback reads the pid through a holder: it can fire
@@ -229,7 +270,9 @@ function runCliWithProcessGroupKill(
         }
         if (aborted) {
           reject(new CliAbortedError());
-        } else if (timedOut) {
+          return;
+        }
+        if (timedOut) {
           // Preserve the killed-by-timeout semantics of execFile's built-in
           // timeout so callers keep reporting a timeout error.
           const timeoutError = (error ??
@@ -238,10 +281,24 @@ function runCliWithProcessGroupKill(
             )) as ExecFileError;
           timeoutError.killed = true;
           reject(timeoutError);
-        } else if (error) {
-          reject(attachCliOutput(error, stdout, stderr));
+          return;
+        }
+        const settle = () => {
+          if (error) {
+            reject(attachCliOutput(error, stdout, stderr));
+          } else {
+            resolve({ stdout: stdout, stderr: stderr });
+          }
+        };
+        // Whatever the CLI left behind in its process group (background dev
+        // servers, watchers, browsers) is terminated before the run settles.
+        if (typeof pid === "number") {
+          terminateProcessGroup(pid, PROCESS_GROUP_KILL_GRACE_MS).then(
+            settle,
+            settle,
+          );
         } else {
-          resolve({ stdout: stdout, stderr: stderr });
+          settle();
         }
       },
     );
@@ -286,14 +343,58 @@ function runCliWithProcessGroupKill(
 }
 
 // Signals a whole process group; a missing group (already exited) or a
-// permission error is tolerated.
+// permission error is tolerated. Pids 0 and 1 are not valid process-group
+// targets (a negative pid of -1 would signal every process).
 function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  if (!Number.isInteger(pid) || pid <= 1) {
+    return;
+  }
   try {
     process.kill(-pid, signal);
   } catch {
     // Nothing more to do: the process group is already gone or cannot be
     // signaled.
   }
+}
+
+// True when at least one process is still a member of the group. A missing
+// group (ESRCH) is gone; EPERM still means the group exists.
+function isProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isInteger(pgid) || pgid <= 1) {
+    return false;
+  }
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+// Terminates the remaining members of a process group: SIGTERM first, then
+// SIGKILL once the grace period elapsed without the group disappearing.
+// Resolves as soon as the group is gone or right after the SIGKILL is sent.
+function terminateProcessGroup(pgid: number, graceMs: number): Promise<void> {
+  if (!isProcessGroupAlive(pgid)) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    signalProcessGroup(pgid, "SIGTERM");
+    const deadline = Date.now() + graceMs;
+    const poll = setInterval(() => {
+      if (!isProcessGroupAlive(pgid)) {
+        clearInterval(poll);
+        resolve();
+        return;
+      }
+      if (Date.now() >= deadline) {
+        clearInterval(poll);
+        signalProcessGroup(pgid, "SIGKILL");
+        resolve();
+      }
+    }, 50);
+    poll.unref();
+  });
 }
 
 // Maximum size of the error detail posted on a task: it must survive the

@@ -30,7 +30,9 @@ RUN apt-get update && \
       openssh-client \
       perl \
       python3 \
+      tini \
       unzip \
+      util-linux \
       wget && \
     rm -rf /var/lib/apt/lists/*
 
@@ -152,13 +154,19 @@ RUN npm install -g \
       @openai/codex@0.177.4 \
       @google/gemini-cli@0.73.0
 
+# Clean-environment command runner (strips the agent's integration env and
+# terminates the command's process group on exit, signal or timeout)
+COPY scripts/agent-run-clean /usr/local/bin/agent-run-clean
+RUN chmod 0755 /usr/local/bin/agent-run-clean
+
 # Verify all tools are available
 RUN node --version && npm --version && git --version && gh --version && \
     kubectl version --client && helm version && yq --version && \
     jq --version && shellcheck --version | head -2 && \
     python3 --version && go version && java --version && \
     cargo --version && rustc --version && qoder --version && \
-    claude --version && copilot --version && codex --version && gemini --version
+    claude --version && copilot --version && codex --version && gemini --version && \
+    tini --version && setsid --version && agent-run-clean -- /bin/true
 
 COPY --from=builder /opt/src/agent/node_modules /opt/app/planner-llm-agent/node_modules
 COPY --from=builder /opt/src/agent/dist /opt/app/planner-llm-agent/dist
@@ -181,4 +189,7 @@ WORKDIR /opt/app/planner-llm-agent
 
 USER planner
 
+# Tini is PID 1: it reaps orphaned grandchildren and forwards SIGTERM/SIGINT
+# to node so the graceful shutdown (terminateLiveProcessGroups) runs.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD [ "node", "dist/App.js" ]
