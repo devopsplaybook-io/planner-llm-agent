@@ -1,35 +1,36 @@
 // Keeps the test suite hermetic: the ambient environment variables of the
 // runtime environment (the agent container defines many of them) must never
-// influence the tests. Every variable relevant to the configuration is
-// deleted before each test; suites whose beforeEach restores a snapshot of
-// the ambient environment call clearConfigEnvironment() again afterwards.
+// influence the tests. Generic integration/config variables are cleared by the
+// shared helper; agent-specific variables are cleared here as well. Suites
+// whose beforeEach restores a snapshot of the ambient environment call
+// clearConfigEnvironment() again afterwards.
+const {
+  clearConfigEnvironment: clearSharedConfigEnvironment,
+} = require("@devopsplaybook.io/common-utils/test-environment");
+
 const ENV_VARIABLE_PREFIXES = [
   "AGENT_",
   "TASK_",
-  "PLANNER_",
   "QODER_",
   "CLAUDE_",
   "COPILOT_",
   "CODEX_",
   "GEMINI_",
   "GITHUB_",
-  "GH_TOKEN",
-  "GIT_",
-  "OPENTELEMETRY_",
-  "NOTIFICATIONS_",
+  "KUBERNETES_WEB_TOKEN_",
+  "OTEL_",
 ];
 
 const ENV_VARIABLE_NAMES = [
-  "DATA_DIR",
   "TMP_DIR",
   "DEV_MODE",
-  "CONFIG_FILE",
   "CORE_SKILLS_PATH",
   "GNUPGHOME",
   "GIT_TERMINAL_PROMPT",
 ];
 
 export function clearConfigEnvironment(): void {
+  clearSharedConfigEnvironment();
   for (const key of Object.keys(process.env)) {
     if (
       ENV_VARIABLE_NAMES.includes(key) ||
@@ -39,6 +40,8 @@ export function clearConfigEnvironment(): void {
     }
   }
 }
+
+clearConfigEnvironment();
 
 beforeEach(() => {
   clearConfigEnvironment();
