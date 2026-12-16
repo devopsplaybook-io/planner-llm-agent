@@ -50,4 +50,4 @@ Rerun only after pushing a fix or when the failure is clearly flaky infrastructu
 - **Never bypass a failing check**: no skipped hooks, no `--no-verify`, no forced or premature merge. Always fix the root cause.
 - **Never report work as done with failing checks**: either get them green or state plainly that they fail and why.
 - **Read the log before guessing**: most failures are visible in the first failed step; re-running blind wastes a full CI cycle.
-- **Local verification is cheaper**: run the project's own checks (`npm test`, `npm run build`, ...) before pushing — the CI cycle is the slow way to learn a test fails.
+- **Local verification is cheaper**: run the project's own checks (`npm test`, `npm run build`, ...) before pushing — the CI cycle is the slow way to learn a test fails. In the agent container, run them through `agent-run-clean -- <command>` when available: it strips the agent's integration environment and cleans up spawned processes.

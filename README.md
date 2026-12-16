@@ -195,7 +195,7 @@ When no default token is configured and exactly one organization token exists, t
 | `OPENTELEMETRY_COLLECTOR_HTTP_LOGS`             | (empty) | OTLP HTTP endpoint for logs; empty means the signal is not exported      |
 | `OPENTELEMETRY_COLLECT_AUTHORIZATION_HEADER`    | (empty) | Value sent as `Authorization: Bearer <value>` on every exported request  |
 
-These settings are consumed when OpenTelemetry initializes at startup, so changing them requires a restart.
+These settings are consumed when OpenTelemetry initializes at startup, so changing them requires a restart. They configure the agent itself only: `OPENTELEMETRY_*` variables are stripped from every task child environment (see [Secrets visible to every task](#secrets-visible-to-every-task)), so apps and tests started by a task cannot export to the live collector under the agent's identity.
 
 ## Git and GitHub authentication
 
@@ -249,13 +249,18 @@ Every task runs a coding-agent CLI with permission bypass. Creating or assigning
 
 ### Secrets visible to every task
 
-The agent process environment is inherited by every CLI, `git` and `gh` child process, so any code a task runs can read all of:
+Every CLI, `git` and `gh` child process receives a sanitized copy of the agent environment: the agent-only variable prefixes `OPENTELEMETRY_*` (collector URLs `OPENTELEMETRY_COLLECTOR_HTTP_TRACES`, `OPENTELEMETRY_COLLECTOR_HTTP_METRICS`, `OPENTELEMETRY_COLLECTOR_HTTP_LOGS` and `OPENTELEMETRY_COLLECT_AUTHORIZATION_HEADER`) and `NOTIFICATIONS_*` are removed before spawning, so task shells, `git`, `gh` and test runs never inherit the agent's live observability configuration or the unused notifications credentials. The agent process itself keeps its own configuration.
+
+The remaining inherited environment still exposes all of:
 
 - `PLANNER_API_KEY` and `PLANNER_URL`;
 - `GITHUB_TOKEN` / `GH_TOKEN` and every `GH_TOKEN_<ORG>` organization token;
 - `GIT_SSH_PRIVATE_KEY` (written to `~/.ssh/id_github`, mode `0600`) and `GIT_GPG_PRIVATE_KEY` with `GIT_GPG_PASSPHRASE` (key in `~/.gnupg`, mode `0700`; the passphrase is cached in `gpg-agent` with a one-year cache TTL);
-- `OPENTELEMETRY_COLLECT_AUTHORIZATION_HEADER`;
+- `OTEL_LIGHT_API_TOKEN`;
+- `KUBERNETES_WEB_TOKEN_*` cluster API tokens;
 - the credentials the CLIs read themselves: `QODER_PERSONAL_ACCESS_TOKEN`, `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY` (the Copilot CLI uses `GH_TOKEN`).
+
+This filtering is **not a sandbox**: task code runs with the same user (uid 10001) as the agent process, so it can still read the agent's own environment through `/proc/<agent-pid>/environ` — including `OPENTELEMETRY_COLLECT_AUTHORIZATION_HEADER`, which is removed from child environments but still readable from the agent process — as well as `~/.ssh`, `~/.gnupg` and `~/.gitconfig`. The sanitization only stops the accidental inheritance and re-export of the live integration configuration by processes started during a task.
 
 ### GitHub organization tokens
 
@@ -296,6 +301,11 @@ The production tree is expected to be clean: `npm audit --omit=dev` reports **0 
 ### Current limitation and possible hardening
 
 Today every configured organization token is exposed to every task. Exposing only the tokens relevant to an action or task would require per-child-process environment and per-task git config/HOME isolation (plus prompt and token-selection changes); it is deliberately not implemented. The isolation boundary today is the container and its namespace: one agent identity per container, single replica.
+
+Two hardening follow-ups are not implemented:
+
+- an `AGENT_*`-prefixed/aliased configuration scheme: agent-only settings would be renamed or aliased in `Config` and the deployment's Secret keys so application-style environment names (`OPENTELEMETRY_*`, `NOTIFICATIONS_*`) no longer exist in the pod environment at all. The sanitized child environment and the [`agent-run-clean`](#clean-command-runner-agent-run-clean) wrapper mitigate the inheritance today;
+- processes that create their own session or process group (for example double-forked daemons started with `setsid`) are outside the process-group cleanup; they remain a container-level concern (the `tini` init reaps them but does not terminate them).
 
 ## Parallel scheduling
 
@@ -432,7 +442,7 @@ For every poll, the agent checks if an assigned task matches the project pattern
 - `status_in_progress` is the status a task is moved to while the agent works on it, so its processing state is visible on Planner. Resolved like `status_error` (action, then `default.status_in_progress`); when neither is set, no transition happens (the historical behavior). The transition is best-effort: when the project status catalog is known and does not contain the status, or when the transition fails, a warning is logged and the task keeps its current status while the processing continues.
 - `status_abort` enables per-task cancellation (see [Cancelling a running task](#cancelling-a-running-task)). Resolved like `status_error` (action, then `default.status_abort`); when neither is set, no task of the action can be cancelled.
 - The optional top-level `instructions` mapping defines named instruction templates: an action `instruction` value that exactly matches a template name resolves to the template content, so several actions can share one long instruction without repeating it. Any other value is used verbatim as an inline instruction, so existing configurations keep working. Template contents are validated at startup (a non-string or empty template fails fast).
-- When the task timeout expires, the whole CLI process group is killed (SIGTERM, then SIGKILL after a 10 seconds grace period), so processes spawned by the coding-agent CLI (shells, `git`, `npm test`, dev servers) cannot survive the timeout. The task then fails and is moved to the resolved `status_error` with an explanation.
+- When the task timeout expires, the whole CLI process group is killed (SIGTERM, then SIGKILL after a 10 seconds grace period), so processes spawned by the coding-agent CLI (shells, `git`, `npm test`, dev servers) cannot survive the timeout. The task then fails and is moved to the resolved `status_error` with an explanation. The same process-group cleanup runs when the CLI exits normally (success or failure): the remaining members of its process group receive SIGTERM, then SIGKILL after the 10 seconds grace period, so background dev servers, watchers or browsers started during the task cannot outlive it. The container runs `tini` as PID 1 to reap orphaned grandchildren and forward shutdown signals to the agent.
 - When the agent starts working on a task, it marks the task with the transient `TASK_RUNNING_LABEL` label and records the model used (and optionally the CLI agent) as provenance labels; the provenance labels stay after the run (see [Task labels](#task-labels)). The legacy one-line start comment (`Agent '<AGENT_NAME>' started working on this task (model <model>).` — the model part only when a model is configured for the task) is disabled by default and re-enabled with `AGENT_START_COMMENT=true`; when enabled, a comment-triggered action posts it on the first run of a task only (stateless: no agent-authored comment exists yet), so a fast comment back-and-forth does not flood the task. The label writes and the comment are best-effort: a failure does not fail the task. While a task runs, a periodic "still working" comment with the elapsed time can be posted on it when `TASK_PROGRESS_COMMENT_INTERVAL` is set (disabled by default): one comment per interval instead of total silence between the start and the summary.
 - The format is checked at startup: when the file exists but is invalid (bad YAML, missing or empty required fields, non-string projects, invalid timeouts, weights or priorities, unknown fields, duplicate project pattern and start status, an invalid `trigger` value, status-move fields set on a comment-triggered action, or a comments action shadowed by a pipeline action on the same start status and overlapping project patterns), the agent exits immediately with the list of problems.
 - When the file does not exist, the agent starts with no action and processes no task (a warning is logged at startup).
@@ -453,11 +463,29 @@ AGENT_ACTIONS_FILE=/tmp/llm-agent.yaml npm run dev
 
 ### Cancelling a running task
 
-When an action (or `default.status_abort`) defines a `status_abort` status, the user can cancel a task while the agent works on it by moving the task to that status on Planner. On the next poll (the polls keep the base `TASK_POLLING_INTERVAL` cadence while tasks run, so the detection latency is bounded by the polling interval — about one minute with the default), the agent kills the whole CLI process group of the task (SIGTERM, then SIGKILL after a 10 seconds grace period, so processes spawned by the CLI cannot survive the cancellation), posts a short comment explaining that the task was aborted at user request and no summary was produced, and lets the task keep the status the user set: no end status, no error status, no finalization. The local task folder is cleaned up when the abort status is the `TASK_STATUS_CLEANUP` status, otherwise on a later poll once the task reaches it.
+When an action (or `default.status_abort`) defines a `status_abort` status, the user can cancel a task while the agent works on it by moving the task to that status on Planner. On the next poll (the polls keep the base `TASK_POLLING_INTERVAL` cadence while tasks run, so the detection latency is bounded by the polling interval — about one minute with the default), the agent kills the whole CLI process group of the task (SIGTERM, then SIGKILL after a 10 seconds grace period, so processes spawned by the CLI cannot survive the cancellation), posts a short comment explaining that the task was aborted at user request and no summary was produced, and lets the task keep the status the user set: no end status, no error status, no finalization. The local task folder is cleaned up when the abort status is the `TASK_STATUS_CLEANUP` status, otherwise on a later poll once the task reaches it. On a normal CLI exit (success or failure) the remaining members of the CLI process group are also terminated (SIGTERM, then SIGKILL after the 10 seconds grace period), and the container's `tini` PID 1 reaps orphaned processes and forwards shutdown signals to the agent.
 
 The abort also wins when the CLI already finished: if the task is moved to the abort status after the run but before the finalization (or before a finalization retry) applies the end status, the summary comment is still posted — aborted work is still reported — but the end status is not applied and the folder is not cleaned: the task keeps the status the user set. When that finalization status re-fetch fails, the decision is deferred to the next retry (no status update is attempted meanwhile).
 
 A completed run is never re-executed because of a finalization failure or a restart: once the CLI work of a task is done, the pending finalization (summary comment and end status) is persisted under `DATA_DIR/finalization/<taskId>.json` with an atomic write and deleted only after a successful delivery. Pending records are reloaded at startup and delivered immediately, so a crash or rolling restart between the CLI completion and the Planner updates resumes the delivery instead of re-running the CLI. The delivery is idempotent: on a retry or after a restart the task is fetched and an identical summary comment already authored by the agent after the run start is detected and not posted again, so a lost comment-creation response never duplicates the summary (a task that is no longer visible is dropped instead of retried for a day). Idempotent Planner reads (GETs) retry up to 3 times with a jittered exponential backoff on a network error, a timeout and a 429/5xx response (the overall retry budget is bounded); plain 4xx responses and writes are never retried at the HTTP level — the writes are retried idempotently by the finalization loop. A failed request reports the truncated response body in its error message so the logs explain the failure.
+
+### Clean command runner (agent-run-clean)
+
+The image installs `agent-run-clean` at `/usr/local/bin/agent-run-clean` (source `scripts/agent-run-clean`). It runs a command with a clean environment and guarantees that the command's process group is cleaned up:
+
+- clean environment: the command only sees `PATH`, `HOME`, `LANG`, `TMPDIR` (inherited when set, safe defaults otherwise) and `NODE_ENV=test`; every other agent variable (`OPENTELEMETRY_*`, `NOTIFICATIONS_*`, `PLANNER_*`, tokens, ...) is dropped by `env -i`. Extra variables must be passed explicitly inside the command, e.g. `agent-run-clean -- sh -c 'PORT=3000 npm run dev'`;
+- new session/process group: the command runs through `setsid --wait` as its own session and process-group leader;
+- cleanup on exit or signal: an `EXIT`/`INT`/`TERM`/`HUP` trap sends `SIGTERM` to the command's process group, waits for the grace period (5 seconds by default, `--grace SECONDS`) and then sends `SIGKILL`, so background dev servers, watchers or browsers cannot outlive the command;
+- optional timeout: `--timeout SECONDS` kills the command's process group after the delay and exits `124`; otherwise the command's exit code is propagated.
+
+Usage:
+
+```sh
+agent-run-clean -- npm test
+agent-run-clean --timeout 120 -- npm run dev
+```
+
+It is recommended for tests and dev servers started during a task (and the `verify-change` workflow): it keeps the agent's live integration configuration out of the test process and cleans up whatever the command spawns.
 
 ### Validating the configuration
 

@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Runs a command with a clean environment (no agent integration variables)
+# in its own session/process group, and terminates the whole process group
+# when the command exits or when the wrapper is interrupted or times out.
+set -u
+
+usage() {
+  cat <<'EOF'
+Usage: agent-run-clean [--timeout SECONDS] [--grace SECONDS] -- COMMAND [ARGS...]
+
+Runs COMMAND with a clean environment (PATH, HOME, LANG, TMPDIR and
+NODE_ENV=test only) in a new session/process group. When COMMAND exits, or
+when the wrapper is interrupted or times out, the remaining members of the
+command's process group receive SIGTERM and then SIGKILL after the grace
+period.
+
+Options:
+  --timeout SECONDS  Kill the command after SECONDS and exit 124
+  --grace SECONDS    Grace period between SIGTERM and SIGKILL (default: 5)
+EOF
+}
+
+die() {
+  echo "agent-run-clean: $*" >&2
+  exit 2
+}
+
+is_seconds() {
+  [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]
+}
+
+now_ms() {
+  local t="${EPOCHREALTIME/./}"
+  echo $((10#$t / 1000))
+}
+
+seconds_to_ms() {
+  local value="$1"
+  local whole="${value%%.*}"
+  local frac=""
+  if [[ "$value" == *.* ]]; then
+    frac="${value#*.}"
+  fi
+  frac="${frac}000"
+  frac="${frac:0:3}"
+  echo $((10#$whole * 1000 + 10#$frac))
+}
+
+timeout_seconds=""
+grace_seconds="5"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --timeout)
+      [[ $# -ge 2 ]] || die "--timeout requires a value"
+      timeout_seconds="$2"
+      shift 2
+      ;;
+    --timeout=*)
+      timeout_seconds="${1#*=}"
+      shift
+      ;;
+    --grace)
+      [[ $# -ge 2 ]] || die "--grace requires a value"
+      grace_seconds="$2"
+      shift 2
+      ;;
+    --grace=*)
+      grace_seconds="${1#*=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option: $1 (use -- before the command)"
+      ;;
+  esac
+done
+
+[[ $# -gt 0 ]] || die "missing command"
+is_seconds "$grace_seconds" || die "invalid --grace value: $grace_seconds"
+if [[ -n "$timeout_seconds" ]]; then
+  is_seconds "$timeout_seconds" || die "invalid --timeout value: $timeout_seconds"
+fi
+
+grace_ms="$(seconds_to_ms "$grace_seconds")"
+timeout_ms=""
+if [[ -n "$timeout_seconds" ]]; then
+  timeout_ms="$(seconds_to_ms "$timeout_seconds")"
+fi
+
+clean_path="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+clean_home="${HOME:-/tmp}"
+clean_lang="${LANG:-C.UTF-8}"
+clean_tmpdir="${TMPDIR:-/tmp}"
+bash_bin="$(command -v bash 2>/dev/null || true)"
+[[ -n "$bash_bin" ]] || bash_bin="/bin/bash"
+
+pid_dir="$(mktemp -d "${TMPDIR:-/tmp}/agent-run-clean.XXXXXX")"
+pidfile="$pid_dir/pid"
+runner_pid=""
+sleep_pid=""
+cleanup_done=0
+
+# shellcheck disable=SC2329
+cleanup() {
+  [[ "$cleanup_done" -eq 1 ]] && return 0
+  cleanup_done=1
+  trap '' INT TERM HUP
+
+  if [[ -n "$sleep_pid" ]]; then
+    kill "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
+  fi
+
+  local pgid=""
+  local attempts=0
+  while [[ -z "$pgid" && "$attempts" -lt 50 ]]; do
+    if [[ -s "$pidfile" ]]; then
+      pgid="$(head -n 1 "$pidfile" 2>/dev/null | tr -d '[:space:]')"
+    fi
+    if [[ -z "$pgid" ]]; then
+      if [[ -n "$runner_pid" ]] && ! kill -0 "$runner_pid" 2>/dev/null && [[ "$attempts" -ge 2 ]]; then
+        break
+      fi
+      sleep 0.02
+      attempts=$((attempts + 1))
+    fi
+  done
+  [[ "$pgid" =~ ^[0-9]+$ ]] || pgid=""
+
+  if [[ -n "$pgid" ]] && kill -0 -- "-$pgid" 2>/dev/null; then
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    local deadline=$(( $(now_ms) + grace_ms ))
+    while kill -0 -- "-$pgid" 2>/dev/null; do
+      if (( $(now_ms) >= deadline )); then
+        kill -KILL -- "-$pgid" 2>/dev/null || true
+        break
+      fi
+      sleep 0.05
+    done
+  fi
+
+  rm -rf "$pid_dir" 2>/dev/null || true
+
+  if [[ -n "$runner_pid" ]]; then
+    # Never block forever on a child the signals could not terminate.
+    local wait_deadline=$(( $(now_ms) + grace_ms + 1000 ))
+    while kill -0 "$runner_pid" 2>/dev/null; do
+      if (( $(now_ms) >= wait_deadline )); then
+        break
+      fi
+      sleep 0.05
+    done
+    if ! kill -0 "$runner_pid" 2>/dev/null; then
+      wait "$runner_pid" 2>/dev/null || true
+    fi
+  fi
+}
+
+# shellcheck disable=SC2329
+on_exit() {
+  local status=$?
+  cleanup
+  exit "$status"
+}
+
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# shellcheck disable=SC2016
+env -i \
+  PATH="$clean_path" \
+  HOME="$clean_home" \
+  LANG="$clean_lang" \
+  TMPDIR="$clean_tmpdir" \
+  NODE_ENV=test \
+  setsid --wait "$bash_bin" -c '
+    printf "%s\n" "$$" > "$1"
+    shift
+    exec "$@"
+  ' agent-run-clean "$pidfile" "$@" &
+runner_pid=$!
+
+start_ms="$(now_ms)"
+timed_out=0
+
+while kill -0 "$runner_pid" 2>/dev/null; do
+  if [[ -n "$timeout_ms" ]] && (( $(now_ms) - start_ms >= timeout_ms )); then
+    timed_out=1
+    break
+  fi
+  sleep 0.05 &
+  sleep_pid=$!
+  wait "$sleep_pid" 2>/dev/null || true
+  sleep_pid=""
+done
+
+if [[ "$timed_out" -eq 1 ]]; then
+  exit 124
+fi
+
+wait "$runner_pid"
+exit $?

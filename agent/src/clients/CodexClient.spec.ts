@@ -299,14 +299,14 @@ describe("CodexClient", () => {
         replyFiles.push(args[lastIndex + 1] as string);
         callbacks.push(callback);
         if (replyFiles.length < 2) {
-          return { pid: replyFiles.length };
+          return { pid: 4240 + replyFiles.length };
         }
         // Both runs started before either reply is written: a shared reply
         // file name would make both runs read the same content.
         fse.writeFileSync(replyFiles[0], "Reply of run 1\n");
         fse.writeFileSync(replyFiles[1], "Reply of run 2\n");
         callbacks.forEach((callback) => callback(null, "event stream", ""));
-        return { pid: 2 };
+        return { pid: 4250 };
       },
     );
 
@@ -343,7 +343,7 @@ describe("CodexClient", () => {
           "Reply of this run\n",
         );
         callback(null, "", "");
-        return { pid: replyFiles.length };
+        return { pid: 4240 + replyFiles.length };
       },
     );
 
