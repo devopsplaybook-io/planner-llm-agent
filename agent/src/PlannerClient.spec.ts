@@ -230,6 +230,33 @@ describe("PlannerClient", () => {
     expect(url).toContain("labels=agent%3Arunning");
   });
 
+  it("should pass the doneSince filter to the task fetch", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }));
+
+    const client = new PlannerClient(config);
+    await client.listAssignedTasks(
+      { id: "user-1", name: "Didier" },
+      undefined,
+      undefined,
+      "2026-12-19T00:00:00.000Z",
+    );
+
+    const url = fetchMock.mock.calls[0]![0] as string;
+    expect(new URL(url).searchParams.get("doneSince")).toBe(
+      "2026-12-19T00:00:00.000Z",
+    );
+  });
+
+  it("should omit the doneSince filter when none is given", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }));
+
+    const client = new PlannerClient(config);
+    await client.listAssignedTasks({ id: "user-1", name: "Didier" });
+
+    const url = fetchMock.mock.calls[0]![0] as string;
+    expect(url).not.toContain("doneSince");
+  });
+
   it("should request every field the agent pipeline relies on", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify([]), { status: 200 }));
 
@@ -1173,6 +1200,94 @@ describe("PlannerClient", () => {
         await client.listProjects();
       }
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("uses the configured reference TTL", async () => {
+      config.PLANNER_REFERENCE_TTL = 10;
+      const nowSpy = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        fetchMock
+          .mockResolvedValueOnce(userResponse("user-1", "Didier"))
+          .mockResolvedValueOnce(userResponse("user-2", "New Name"));
+
+        const client = new PlannerClient(config);
+        await client.getCurrentUser();
+
+        nowSpy.mockReturnValue(1_000_000 + 9_999);
+        await expect(client.getCurrentUser()).resolves.toEqual({
+          id: "user-1",
+          name: "Didier",
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        nowSpy.mockReturnValue(1_000_000 + 10_000);
+        await expect(client.getCurrentUser()).resolves.toEqual({
+          id: "user-2",
+          name: "New Name",
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("falls back to the default TTL for an invalid hot-reloaded value", async () => {
+      config.PLANNER_REFERENCE_TTL = 0;
+      const nowSpy = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        fetchMock
+          .mockResolvedValueOnce(userResponse("user-1", "Didier"))
+          .mockResolvedValueOnce(userResponse("user-2", "New Name"));
+
+        const client = new PlannerClient(config);
+        await client.getCurrentUser();
+
+        nowSpy.mockReturnValue(1_000_000 + PLANNER_REFERENCE_TTL_MS - 1);
+        await client.getCurrentUser();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        nowSpy.mockReturnValue(1_000_000 + PLANNER_REFERENCE_TTL_MS);
+        await expect(client.getCurrentUser()).resolves.toEqual({
+          id: "user-2",
+          name: "New Name",
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("invalidates the cache when the Planner identity changes", async () => {
+      fetchMock.mockImplementation(async (url: string) =>
+        String(url).endsWith("/api/users/me")
+          ? userResponse("user-1", "Didier")
+          : projectsResponse("Project A"),
+      );
+
+      const client = new PlannerClient(config);
+      await client.getCurrentUser();
+      await client.listProjects();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      config.PLANNER_API_KEY = "rotated-key";
+      await client.getCurrentUser();
+      await client.listProjects();
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          headers: expect.objectContaining({ "x-api-key": "rotated-key" }),
+        }),
+      );
+
+      config.PLANNER_URL = "http://other-planner.test:8080";
+      await client.getCurrentUser();
+      await client.listProjects();
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        "http://other-planner.test:8080/api/projects",
+        expect.objectContaining({ method: "GET" }),
+      );
     });
   });
 

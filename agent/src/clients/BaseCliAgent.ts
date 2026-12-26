@@ -30,6 +30,59 @@ export const MODEL_LIST_FAILURE_TTL_MS = 5 * 60 * 1000;
 const MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 
 /**
+ * Resolves the task timeout in seconds: the action timeout, then the actions
+ * default timeout, then the global TASK_TIMEOUT, then the built-in default. A
+ * value invalid for the timer (non-integer, non-positive or above
+ * MAX_DELAY_SECONDS) is skipped so a hot-reloaded bad value falls back instead
+ * of arming an immediate timeout.
+ */
+export function resolveTaskTimeoutSeconds(
+  config: Config,
+  agentActions?: AgentActionsConfig | null,
+  action?: { timeout?: number | null } | null,
+): number {
+  const candidates = [
+    action?.timeout,
+    agentActions?.defaultTimeout,
+    config.TASK_TIMEOUT,
+  ];
+  for (const candidate of candidates) {
+    if (isValidTimeoutSeconds(candidate)) {
+      return candidate;
+    }
+  }
+  return DEFAULT_TASK_TIMEOUT_SECONDS;
+}
+
+function isValidTimeoutSeconds(
+  value: number | null | undefined,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value > 0 &&
+    value <= MAX_DELAY_SECONDS
+  );
+}
+
+function timeoutSecondsLabel(timeoutMs: number): number {
+  return Math.max(1, Math.ceil(timeoutMs / 1000));
+}
+
+// Raised when a CLI run is killed by its timeout or when the task timeout
+// budget was already exhausted before the CLI was spawned.
+export class CliTimeoutError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "CliTimeoutError";
+  }
+}
+
+export function isCliTimeoutError(error: unknown): error is CliTimeoutError {
+  return error instanceof CliTimeoutError;
+}
+
+/**
  * CLI-agnostic implementation of a coding-agent client: task prompt
  * composition, model resolution, summary capture, footer building and usage
  * persistence. The concrete adapters only describe how their CLI is invoked
@@ -190,6 +243,7 @@ export abstract class BaseCliAgent implements CliAgentClient {
     options?: TaskOptions,
   ): Promise<string> {
     const span = OTelTracer().startSpan(`${this.name}-client.perform-task`);
+    span.setAttribute("agent", this.name);
     // Every task runs in its own working directory (provided by the caller)
     // so parallel tasks never share one and cannot collide on the
     // filesystem; the notes file directory is the fallback.
@@ -198,42 +252,81 @@ export abstract class BaseCliAgent implements CliAgentClient {
     // The arguments identify the per-invocation resources (reply file):
     // they are kept for the settled cleanup below.
     let args: string[] | null = null;
+    // Outcome of the CLI stage, set on the root and cli-run spans: a
+    // preparation failure (before the CLI runs) stays 'error'.
+    let outcome: "success" | "timeout" | "error" | "aborted" | null = null;
+    let sessionModel = "auto";
     try {
-      // Remove any summary file left over from a previous run so only the
-      // output of this run is picked up.
-      try {
-        await fse.remove(summaryFile);
-      } catch {
-        // Non-fatal: the CLI overwrites the file anyway.
-      }
-      const prompt = await this.buildTaskPrompt(notesFile, workingDir, options);
-      // The model of the matching action or the actions default model; the
-      // task description still takes priority over both.
-      const model = resolveModel(task, options?.model?.trim() ?? "");
-      if (model !== null) {
-        logger.info(
-          `${this.displayName} model: ${model.model} (from ${model.source})`,
-        );
-        await this.warnIfModelInvalid(model.model);
-      }
-      args = this.buildPromptArgs(prompt, model?.model ?? null);
-      const usageBefore = await this.readUsage();
-      logger.info(
-        `${this.usageLabel()} before task: ${formatUsageValue(usageBefore)}`,
+      // Stage 1: prepare the prompt, the model and the usage baseline.
+      const prepareSpan = OTelTracer().startSpan(
+        `${this.name}-client.perform-task.prepare`,
+        span,
       );
-      // The task timeout is configurable (per-action timeout, then the
-      // actions default.timeout, then the global TASK_TIMEOUT, in seconds)
-      // so long-running tasks are not cut off by a hardcoded limit.
-      // The session metrics time the CLI process itself and are recorded
-      // for failures (timeout, CLI error) as well.
-      const sessionModel = model?.model ?? "auto";
+      let model: { model: string; source: string } | null = null;
+      let promptArgs: string[] = [];
+      let usageBefore: number | null = null;
+      try {
+        // Remove any summary file left over from a previous run so only the
+        // output of this run is picked up.
+        try {
+          await fse.remove(summaryFile);
+        } catch {
+          // Non-fatal: the CLI overwrites the file anyway.
+        }
+        const prompt = await this.buildTaskPrompt(notesFile, workingDir, options);
+        // The model of the matching action or the actions default model; the
+        // task description still takes priority over both.
+        model = resolveModel(task, options?.model?.trim() ?? "");
+        if (model !== null) {
+          logger.info(
+            `${this.displayName} model: ${model.model} (from ${model.source})`,
+          );
+          await this.warnIfModelInvalid(model.model);
+        }
+        promptArgs = this.buildPromptArgs(prompt, model?.model ?? null);
+        args = promptArgs;
+        usageBefore = await this.readUsage();
+        logger.info(
+          `${this.usageLabel()} before task: ${formatUsageValue(usageBefore)}`,
+        );
+      } catch (error) {
+        prepareSpan.recordException(error as Error);
+        throw error;
+      } finally {
+        prepareSpan.end();
+      }
+      // Stage 2: run the CLI within the remaining task budget (the resolved
+      // timeout, capped by the shared task deadline). The session metrics
+      // time the CLI process itself and are recorded for failures (timeout,
+      // CLI error) as well.
+      sessionModel = model?.model ?? "auto";
       const sessionStartedAt = Date.now();
+      const configuredMs = this.taskTimeoutSeconds(options) * 1000;
+      const effectiveMs =
+        options?.deadlineMs !== undefined
+          ? Math.min(configuredMs, options.deadlineMs - Date.now())
+          : configuredMs;
+      const cliRunSpan = OTelTracer().startSpan(
+        `${this.name}-client.perform-task.cli-run`,
+        span,
+      );
+      for (const stageSpan of [span, cliRunSpan]) {
+        stageSpan.setAttribute("agent", this.name);
+        stageSpan.setAttribute("model", sessionModel);
+        stageSpan.setAttribute("timeout_seconds", Math.max(0, effectiveMs) / 1000);
+      }
       let result: { stdout: string; stderr: string };
       try {
+        if (effectiveMs <= 0) {
+          throw new CliTimeoutError(
+            `${this.displayName} task execution timed out after ${timeoutSecondsLabel(effectiveMs)} seconds`,
+            { cause: new Error("task timeout budget exhausted") },
+          );
+        }
         result = await this.runAgentCli(
-          args,
+          promptArgs,
           {
-            timeout: this.taskTimeoutSeconds(options) * 1000,
+            timeout: effectiveMs,
             windowsHide: true,
             cwd: workingDir,
             maxBuffer: MAX_BUFFER_BYTES,
@@ -242,87 +335,120 @@ export abstract class BaseCliAgent implements CliAgentClient {
           },
           "task execution",
         );
-      } catch (error) {
+        outcome = "success";
+        cliRunSpan.setAttribute("outcome", "success");
+        span.setAttribute("outcome", "success");
         this.sessionMetrics.record({
           agent: this.name,
           model: sessionModel,
           durationMs: Date.now() - sessionStartedAt,
-          status: "error",
+          status: "success",
+        });
+      } catch (error) {
+        outcome = isCliAbortError(error)
+          ? "aborted"
+          : isCliTimeoutError(error)
+            ? "timeout"
+            : "error";
+        cliRunSpan.setAttribute("outcome", outcome);
+        span.setAttribute("outcome", outcome);
+        cliRunSpan.recordException(error as Error);
+        this.sessionMetrics.record({
+          agent: this.name,
+          model: sessionModel,
+          durationMs: Date.now() - sessionStartedAt,
+          status: isCliTimeoutError(error) ? "timeout" : "error",
         });
         throw error;
+      } finally {
+        cliRunSpan.end();
       }
-      this.sessionMetrics.record({
-        agent: this.name,
-        model: sessionModel,
-        durationMs: Date.now() - sessionStartedAt,
-        status: "success",
-      });
-      const usageAfter = this.extractUsage(result.stdout);
-      if (usageAfter !== null) {
-        await this.writeUsage(usageAfter);
-      }
-      logger.info(
-        `${this.usageLabel()} after task: ${formatUsageValue(usageAfter)}`,
+      // Stage 3: collect the reply, the usage and the footer.
+      const collectSpan = OTelTracer().startSpan(
+        `${this.name}-client.perform-task.collect-reply`,
+        span,
       );
-      // Prefer the summary file the CLI was asked to write, then the parsed
-      // reply, then the raw stdout as a last resort.
-      let summary = "";
-      let source = "";
       try {
-        if (await fse.pathExists(summaryFile)) {
-          summary = (await fse.readFile(summaryFile, "utf8")).trim();
-          await fse.remove(summaryFile);
-          source = "summary file";
+        const usageAfter = this.extractUsage(result.stdout);
+        if (usageAfter !== null) {
+          await this.writeUsage(usageAfter);
         }
-      } catch {
-        // Fall back to the CLI output when the file cannot be read.
-      }
-      if (summary.length === 0) {
-        const reply = await this.parseReply(result, args ?? undefined);
-        if (reply !== null && reply.length > 0) {
-          summary = reply;
-          source = "cli reply";
-        } else {
-          summary = result.stdout.trim();
-          source = summary.length > 0 ? "stdout" : "";
-        }
-      }
-      if (summary.length === 0) {
-        logger.error(
-          `${this.displayName} produced no summary (stdout: ${result.stdout.length} chars, stderr: ${result.stderr.length} chars)`,
+        logger.info(
+          `${this.usageLabel()} after task: ${formatUsageValue(usageAfter)}`,
         );
-        if (result.stdout.trim().length > 0) {
-          logger.error(
-            `${this.displayName} stdout: ${result.stdout.trim().slice(0, 500)}`,
-          );
+        // Prefer the summary file the CLI was asked to write, then the parsed
+        // reply, then the raw stdout as a last resort.
+        let summary = "";
+        let source = "";
+        try {
+          if (await fse.pathExists(summaryFile)) {
+            summary = (await fse.readFile(summaryFile, "utf8")).trim();
+            await fse.remove(summaryFile);
+            source = "summary file";
+          }
+        } catch {
+          // Fall back to the CLI output when the file cannot be read.
         }
-        if (result.stderr.trim().length > 0) {
-          logger.error(
-            `${this.displayName} stderr: ${result.stderr.trim().slice(0, 500)}`,
-          );
+        if (summary.length === 0) {
+          const reply = await this.parseReply(result, args ?? undefined);
+          if (reply !== null && reply.length > 0) {
+            summary = reply;
+            source = "cli reply";
+          } else {
+            summary = result.stdout.trim();
+            source = summary.length > 0 ? "stdout" : "";
+          }
         }
-        const emptyFooter = this.buildFooter(
+        if (summary.length === 0) {
+          logger.error(
+            `${this.displayName} produced no summary (stdout: ${result.stdout.length} chars, stderr: ${result.stderr.length} chars)`,
+          );
+          if (result.stdout.trim().length > 0) {
+            logger.error(
+              `${this.displayName} stdout: ${result.stdout.trim().slice(0, 500)}`,
+            );
+          }
+          if (result.stderr.trim().length > 0) {
+            logger.error(
+              `${this.displayName} stderr: ${result.stderr.trim().slice(0, 500)}`,
+            );
+          }
+          const emptyFooter = this.buildFooter(
+            model,
+            usageBefore,
+            usageAfter,
+            Date.now() - sessionStartedAt,
+          );
+          const noOutputMessage = `Task executed (no output returned by ${this.displayName})`;
+          return emptyFooter.length > 0
+            ? `${noOutputMessage}\n\n${emptyFooter}`
+            : noOutputMessage;
+        }
+        logger.info(
+          `${this.displayName} summary captured from ${source} (${summary.length} chars)`,
+        );
+        const footer = this.buildFooter(
           model,
           usageBefore,
           usageAfter,
           Date.now() - sessionStartedAt,
         );
-        const noOutputMessage = `Task executed (no output returned by ${this.displayName})`;
-        return emptyFooter.length > 0
-          ? `${noOutputMessage}\n\n${emptyFooter}`
-          : noOutputMessage;
+        return footer.length > 0 ? `${summary}\n\n${footer}` : summary;
+      } catch (error) {
+        collectSpan.recordException(error as Error);
+        throw error;
+      } finally {
+        collectSpan.end();
       }
-      logger.info(
-        `${this.displayName} summary captured from ${source} (${summary.length} chars)`,
-      );
-      const footer = this.buildFooter(
-        model,
-        usageBefore,
-        usageAfter,
-        Date.now() - sessionStartedAt,
-      );
-      return footer.length > 0 ? `${summary}\n\n${footer}` : summary;
+    } catch (error) {
+      if (outcome === "success") {
+        span.setAttribute("outcome", "error");
+      }
+      throw error;
     } finally {
+      if (outcome === null) {
+        span.setAttribute("outcome", "error");
+      }
       if (args !== null) {
         this.onInvocationSettled(args);
       }
@@ -379,28 +505,15 @@ export abstract class BaseCliAgent implements CliAgentClient {
     }
   }
 
-  // The task timeout in seconds: the per-action timeout, then TASK_TIMEOUT,
-  // then the built-in default. A hot-reloaded value above the timer maximum
-  // would overflow the millisecond delay (Node clamps it to about 1 ms), so
-  // it falls back instead of arming an immediate timeout.
+  // The task timeout in seconds: the per-action timeout resolved by the
+  // caller, then the actions default timeout, then TASK_TIMEOUT, then the
+  // built-in default. A hot-reloaded value above the timer maximum would
+  // overflow the millisecond delay (Node clamps it to about 1 ms), so it
+  // falls back instead of arming an immediate timeout.
   private taskTimeoutSeconds(options?: TaskOptions): number {
-    const resolved = options?.timeoutSeconds;
-    if (this.isValidTimeoutSeconds(resolved)) {
-      return resolved;
-    }
-    const configured = this.config.TASK_TIMEOUT;
-    return this.isValidTimeoutSeconds(configured)
-      ? configured
-      : DEFAULT_TASK_TIMEOUT_SECONDS;
-  }
-
-  private isValidTimeoutSeconds(value: number | undefined): value is number {
-    return (
-      typeof value === "number" &&
-      Number.isInteger(value) &&
-      value > 0 &&
-      value <= MAX_DELAY_SECONDS
-    );
+    return resolveTaskTimeoutSeconds(this.config, this.agentActions, {
+      timeout: options?.timeoutSeconds,
+    });
   }
 
   // The models available to the account, listed once by the CLI and cached
@@ -505,8 +618,8 @@ export abstract class BaseCliAgent implements CliAgentClient {
         );
       }
       if (execError.killed) {
-        throw new Error(
-          `${this.displayName} ${action} timed out after ${Math.round((options.timeout ?? 0) / 1000)} seconds`,
+        throw new CliTimeoutError(
+          `${this.displayName} ${action} timed out after ${timeoutSecondsLabel(options.timeout ?? 0)} seconds`,
           { cause: error },
         );
       }

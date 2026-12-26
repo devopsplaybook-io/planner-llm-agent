@@ -64,6 +64,21 @@ describe("AgentSessionMetrics", () => {
     });
   });
 
+  it("records timeout sessions with the timeout status", () => {
+    const { meterProvider, histograms } = createMeterMock();
+    const metrics = new AgentSessionMetrics(
+      meterProvider as unknown as StandardMeter,
+    );
+
+    metrics.record(buildSession({ model: "auto", status: "timeout" }));
+
+    expect(histograms["session.duration"].record).toHaveBeenCalledWith(12.345, {
+      agent: "qoder",
+      model: "auto",
+      status: "timeout",
+    });
+  });
+
   it("stays disabled when the meter provider fails", () => {
     const meterProvider = {
       createHistogram: jest.fn(() => {

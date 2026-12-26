@@ -41,6 +41,8 @@ describe("Config", () => {
       expect(config.AGENT_ACTIONS_FILE).toBe("/etc/planner/llm-agent.yaml");
       expect(config.PLANNER_URL).toBe("http://localhost:8080");
       expect(config.PLANNER_API_KEY).toBe("");
+      expect(config.PLANNER_REFERENCE_TTL).toBe(300);
+      expect(config.TASK_DONE_SINCE_DAYS).toBe(7);
       expect(config.TASK_POLLING_INTERVAL).toBe(60);
       expect(config.TASK_STATUS_CLEANUP).toBe("Done");
       expect(config.TASK_DEPENDENCY_SATISFIED_STATUS).toBe("Done");
@@ -237,6 +239,31 @@ describe("Config", () => {
       const envConfig = new Config();
       await envConfig.reload();
       expect(envConfig.TASK_ADJUSTMENT_MAX_ROUNDS).toBe(0);
+
+      await fs.remove(tmpDir);
+    });
+
+    it("should load the reference cache TTL and the finished task window from the config file and environment", async () => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-config-"));
+      const configFile = path.join(tmpDir, "config.json");
+      await fs.writeJson(configFile, {
+        PLANNER_REFERENCE_TTL: 120,
+        TASK_DONE_SINCE_DAYS: 0,
+      });
+      process.env.CONFIG_FILE = configFile;
+
+      const config = new Config();
+      await config.reload();
+      // Zero disables the doneSince filter: it is a valid configured value.
+      expect(config.PLANNER_REFERENCE_TTL).toBe(120);
+      expect(config.TASK_DONE_SINCE_DAYS).toBe(0);
+
+      process.env.PLANNER_REFERENCE_TTL = "45";
+      process.env.TASK_DONE_SINCE_DAYS = "30";
+      const envConfig = new Config();
+      await envConfig.reload();
+      expect(envConfig.PLANNER_REFERENCE_TTL).toBe(45);
+      expect(envConfig.TASK_DONE_SINCE_DAYS).toBe(30);
 
       await fs.remove(tmpDir);
     });
@@ -530,6 +557,39 @@ describe("Config", () => {
       ]);
     });
 
+    it("should report an invalid PLANNER_REFERENCE_TTL", () => {
+      for (const value of [0, -1, NaN, 2147484]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.PLANNER_REFERENCE_TTL = value;
+
+        expect(config.validate()).toEqual([
+          `PLANNER_REFERENCE_TTL must be a positive integer of at most 2147483 seconds (current value: '${value}')`,
+        ]);
+      }
+    });
+
+    it("should report an invalid TASK_DONE_SINCE_DAYS", () => {
+      for (const value of [-1, NaN, 3651]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.TASK_DONE_SINCE_DAYS = value;
+
+        expect(config.validate()).toEqual([
+          `TASK_DONE_SINCE_DAYS must be a non-negative integer of at most 3650 days (0 disables the filter) (current value: '${value}')`,
+        ]);
+      }
+    });
+
+    it("should accept the TASK_DONE_SINCE_DAYS boundaries", () => {
+      for (const value of [0, 3650]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.TASK_DONE_SINCE_DAYS = value;
+        expect(config.validate()).toEqual([]);
+      }
+    });
+
     it("should accept the default label settings", () => {
       const config = new Config();
       config.PLANNER_API_KEY = "key";
@@ -725,6 +785,7 @@ describe("Config", () => {
       const secondsKeys: [string, number][] = [
         ["TASK_POLLING_INTERVAL", 2147483],
         ["TASK_POLLING_MAX_INTERVAL", 2147483],
+        ["PLANNER_REFERENCE_TTL", 2147483],
         ["TASK_TIMEOUT", 2147483],
         ["AGENT_EVALUATION_TIMEOUT", 2147483],
         ["TASK_PROGRESS_COMMENT_INTERVAL", 2147483],
