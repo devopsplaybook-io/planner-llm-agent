@@ -6,7 +6,7 @@ export interface AgentSessionRecord {
   agent: string;
   model: string;
   durationMs: number;
-  status: "success" | "error";
+  status: "success" | "error" | "timeout";
 }
 
 // Instrument types derived from the meter factory: the agent has no direct

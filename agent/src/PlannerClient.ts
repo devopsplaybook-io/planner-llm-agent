@@ -4,17 +4,22 @@ import * as fse from "fs-extra";
 import { open, type FileHandle } from "fs/promises";
 import * as path from "path";
 import { withFileWriteLock } from "./AtomicFile";
-import { Config } from "./Config";
+import { Config, DEFAULT_PLANNER_REFERENCE_TTL_SECONDS, MAX_DELAY_SECONDS } from "./Config";
 import { OTelTracer } from "./OTelContext";
 
 const REQUEST_TIMEOUT_MS = 30000;
 
-// Reference data (the agent's own user and the visible project catalog) is
-// cached for this long: a project added or renamed becomes visible within at
-// most 60 s, i.e. at the next poll after the cache expires. Failed fetches
-// are never cached and are retried on the next call; concurrent callers share
-// a single in-flight request.
-export const PLANNER_REFERENCE_TTL_MS = 60_000;
+// Built-in reference data cache lifetime (the agent's own user and the
+// visible project catalog), also the fallback for an invalid hot-reloaded
+// PLANNER_REFERENCE_TTL. The configured value is read on every cache check, so
+// a hot-reloaded TTL applies immediately; an entry is valid while it is newer
+// than the TTL and was fetched with the same Planner URL and API key (a
+// credential or URL change invalidates it immediately). A project added or
+// renamed becomes visible within at most the TTL. Failed fetches are never
+// cached and are retried on the next call; concurrent callers share a single
+// in-flight request.
+export const PLANNER_REFERENCE_TTL_MS =
+  DEFAULT_PLANNER_REFERENCE_TTL_SECONDS * 1000;
 
 // Conservative, centralised retry policy for idempotent (GET) requests. A
 // transient network error, timeout, 429 or 5xx is retried with a full-jitter
@@ -155,12 +160,16 @@ export class PlannerClient {
   private retryBaseDelayMs: number;
   private retryMaxDelayMs: number;
   private retryTotalBudgetMs: number;
-  private currentUserCache: { user: PlannerUser; expiresAt: number } | null =
-    null;
+  private currentUserCache: {
+    user: PlannerUser;
+    fetchedAt: number;
+    identity: string;
+  } | null = null;
   private currentUserInFlight: Promise<PlannerUser> | null = null;
   private projectsCache: {
     projects: PlannerProject[];
-    expiresAt: number;
+    fetchedAt: number;
+    identity: string;
   } | null = null;
   private projectsInFlight: Promise<PlannerProject[]> | null = null;
 
@@ -175,9 +184,33 @@ export class PlannerClient {
       retryOptions?.totalBudgetMs ?? REQUEST_RETRY_TOTAL_BUDGET_MS;
   }
 
+  // The configured reference cache TTL in milliseconds; an invalid
+  // hot-reloaded value falls back to the built-in default.
+  private referenceTtlMs(): number {
+    const configured = this.config.PLANNER_REFERENCE_TTL;
+    if (
+      Number.isInteger(configured) &&
+      configured > 0 &&
+      configured <= MAX_DELAY_SECONDS
+    ) {
+      return configured * 1000;
+    }
+    return PLANNER_REFERENCE_TTL_MS;
+  }
+
+  // Identity of the Planner configuration a cached reference entry was
+  // fetched with: a URL or API key change invalidates the cache immediately.
+  private referenceIdentity(): string {
+    return `${this.config.PLANNER_URL}|${this.config.PLANNER_API_KEY}`;
+  }
+
   public async getCurrentUser(): Promise<PlannerUser> {
     const cached = this.currentUserCache;
-    if (cached !== null && Date.now() < cached.expiresAt) {
+    if (
+      cached !== null &&
+      cached.identity === this.referenceIdentity() &&
+      Date.now() - cached.fetchedAt < this.referenceTtlMs()
+    ) {
       return cached.user;
     }
     let inFlight = this.currentUserInFlight;
@@ -185,7 +218,8 @@ export class PlannerClient {
       inFlight = this.fetchCurrentUser().then((user) => {
         this.currentUserCache = {
           user,
-          expiresAt: Date.now() + PLANNER_REFERENCE_TTL_MS,
+          fetchedAt: Date.now(),
+          identity: this.referenceIdentity(),
         };
         return user;
       });
@@ -244,6 +278,7 @@ export class PlannerClient {
     user: PlannerUser,
     projectIds?: string[],
     labels?: string[],
+    doneSince?: string,
   ): Promise<PlannerTask[]> {
     const span = OTelTracer().startSpan("planner-client.list-assigned-tasks");
     try {
@@ -253,6 +288,9 @@ export class PlannerClient {
       }
       if (labels && labels.length > 0) {
         path += `&labels=${encodeURIComponent(labels.join(","))}`;
+      }
+      if (doneSince) {
+        path += `&doneSince=${encodeURIComponent(doneSince)}`;
       }
       const body = await this.request(path, "GET", span);
       if (!Array.isArray(body)) {
@@ -572,7 +610,11 @@ export class PlannerClient {
 
   public async listProjects(): Promise<PlannerProject[]> {
     const cached = this.projectsCache;
-    if (cached !== null && Date.now() < cached.expiresAt) {
+    if (
+      cached !== null &&
+      cached.identity === this.referenceIdentity() &&
+      Date.now() - cached.fetchedAt < this.referenceTtlMs()
+    ) {
       return cached.projects;
     }
     let inFlight = this.projectsInFlight;
@@ -580,7 +622,8 @@ export class PlannerClient {
       inFlight = this.fetchProjects().then((projects) => {
         this.projectsCache = {
           projects,
-          expiresAt: Date.now() + PLANNER_REFERENCE_TTL_MS,
+          fetchedAt: Date.now(),
+          identity: this.referenceIdentity(),
         };
         return projects;
       });

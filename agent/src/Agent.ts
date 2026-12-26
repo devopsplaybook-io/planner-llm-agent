@@ -15,7 +15,10 @@ import {
   type CliAgentClient,
   type TaskOptions,
 } from "./clients/CliAgent";
-import { resolveModel } from "./clients/BaseCliAgent";
+import {
+  resolveModel,
+  resolveTaskTimeoutSeconds,
+} from "./clients/BaseCliAgent";
 import {
   extractErrorOutputTail,
   isCliAbortError,
@@ -487,6 +490,8 @@ export class Agent {
       const fetchedTasks = await this.planner.listAssignedTasks(
         user,
         projectScope ?? undefined,
+        undefined,
+        this.taskDoneSince(actions),
       );
       const tasks = this.filterTasksWithValidIds(fetchedTasks);
       await this.cleanupCompletedTasks(tasks);
@@ -623,6 +628,22 @@ export class Agent {
       await this.retryDueFinalizations();
     }
     return outcome;
+  }
+
+  // The doneSince filter cuts the finished tasks out of the poll payload:
+  // Planner keeps every non-Done task plus the Done tasks updated since the
+  // cutoff. It is disabled when TASK_DONE_SINCE_DAYS is 0 or invalid, and
+  // automatically when an action starts in Done: a task just completed would
+  // otherwise drop out of the list before that action could pick it up again.
+  private taskDoneSince(actions: AgentAction[]): string | undefined {
+    const days = this.config.TASK_DONE_SINCE_DAYS;
+    if (!Number.isInteger(days) || days <= 0 || days > 3650) {
+      return undefined;
+    }
+    if (actions.some((action) => action.statusStart === "Done")) {
+      return undefined;
+    }
+    return new Date(Date.now() - days * 86_400_000).toISOString();
   }
 
   // Defense in depth against a compromised Planner: task ids feed filesystem
@@ -1172,16 +1193,22 @@ export class Agent {
       const taskDir = this.getTaskDir(task.id);
       await fse.ensureDir(taskDir);
       // The timeout resolves to the action timeout, then the actions
-      // default timeout; when neither is configured the global TASK_TIMEOUT
-      // (which defaults to 1 hour) applies (see BaseCliAgent.performTask).
+      // default timeout, then the global TASK_TIMEOUT (which defaults to
+      // 1 hour). It is one budget for the whole task run: the deadline is
+      // fixed when the task starts and shared by the primary run, the
+      // fallback run and the adjustment rounds (see BaseCliAgent.performTask).
+      const timeoutSeconds = resolveTaskTimeoutSeconds(
+        this.config,
+        this.agentActions,
+        action,
+      );
+      const deadlineMs = startedAt + timeoutSeconds * 1000;
       const cliAgent = await this.getCliAgent(selectedAgent);
       const taskOptions: TaskOptions = {
         model: defaultModel,
         instruction: action.instruction,
-        timeoutSeconds:
-          action.timeout ??
-          this.agentActions?.defaultTimeout ??
-          this.config.TASK_TIMEOUT,
+        timeoutSeconds,
+        deadlineMs,
         cwd: taskDir,
         abortSignal: abortController.signal,
       };
@@ -1215,6 +1242,18 @@ export class Agent {
           const primaryModel = resolvedModel.length > 0 ? resolvedModel : "auto";
           const fallbackModel =
             fallback.model.length > 0 ? fallback.model : "auto";
+          // The timeout budget is shared by the whole task run: when the
+          // primary run used it up, the fallback is skipped and the primary
+          // failure is reported right away.
+          if (
+            taskOptions.deadlineMs !== undefined &&
+            taskOptions.deadlineMs - Date.now() < 1000
+          ) {
+            logger.warn(
+              `Primary agent '${selectedAgent}' (model '${primaryModel}') failed for task '${task.title}' (${task.id}): ${(error as Error).message}; fallback agent '${fallback.agent}' (model '${fallbackModel}') skipped: task timeout budget exhausted`,
+            );
+            throw error;
+          }
           logger.warn(
             `Primary agent '${selectedAgent}' (model '${primaryModel}') failed for task '${task.title}' (${task.id}): ${(error as Error).message}; re-running with the fallback agent '${fallback.agent}' (model '${fallbackModel}')`,
           );
@@ -1476,6 +1515,19 @@ export class Agent {
       if (roundsUsed >= maxRounds) {
         logger.warn(
           `Task '${task.title}' (${task.id}) received ${newComments.length} new comment(s) after the adjustment budget of ${maxRounds} round(s) was used up: finalizing with the current summary`,
+        );
+        return { summary, contentVersion, processedCommentId };
+      }
+      // The adjustment rounds share the task timeout budget: once the
+      // deadline is reached the task finalizes with the last summary, and
+      // the watermark stays behind the new comments so a later poll re-runs
+      // the task.
+      if (
+        taskOptions.deadlineMs !== undefined &&
+        taskOptions.deadlineMs - Date.now() < 1000
+      ) {
+        logger.warn(
+          `Task '${task.title}' (${task.id}) received ${newComments.length} new comment(s) after the task timeout budget was exhausted: finalizing with the current summary`,
         );
         return { summary, contentVersion, processedCommentId };
       }

@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import type { AgentActionsConfig } from "./AgentActions";
 import { Config } from "./Config";
-import { BaseCliAgent, MODEL_LIST_FAILURE_TTL_MS, extractTaskModel, resolveModel } from "./clients/BaseCliAgent";
+import { BaseCliAgent, CliTimeoutError, MODEL_LIST_FAILURE_TTL_MS, extractTaskModel, resolveModel, resolveTaskTimeoutSeconds } from "./clients/BaseCliAgent";
 import { CliAbortedError, runCli } from "./CliUtils";
 import type { RunCliOptions } from "./CliUtils";
 import { invalidateSkillsCache } from "./CoreSkills";
@@ -35,13 +35,33 @@ jest.mock("./OTelContext", () => {
   // Session metric instruments, recreated on every instrument creation so
   // a fresh client always gets fresh mocks.
   const histograms: Record<string, { record: jest.Mock }> = {};
+  // Spans created by the client (root and stage spans), with the recorded
+  // attributes and the end/recordException calls.
+  const spans: {
+    name: string;
+    parent: unknown;
+    attributes: Record<string, unknown>;
+    end: jest.Mock;
+    setAttribute: jest.Mock;
+    recordException: jest.Mock;
+  }[] = [];
   return {
     OTelTracer: jest.fn(() => ({
-      startSpan: jest.fn(() => ({
-        end: jest.fn(),
-        setAttribute: jest.fn(),
-        recordException: jest.fn(),
-      })),
+      startSpan: jest.fn((name: string, parent?: unknown) => {
+        const span = {
+          name,
+          parent,
+          attributes: {} as Record<string, unknown>,
+          end: jest.fn(),
+          setAttribute: jest.fn(),
+          recordException: jest.fn(),
+        };
+        span.setAttribute.mockImplementation((key: string, value: unknown) => {
+          span.attributes[key] = value;
+        });
+        spans.push(span);
+        return span;
+      }),
     })),
     OTelLogger: jest.fn(() => ({
       createModuleLogger: jest.fn((module: string) => {
@@ -64,6 +84,7 @@ jest.mock("./OTelContext", () => {
     })),
     __moduleLoggers: moduleLoggers,
     __histograms: histograms,
+    __spans: spans,
   };
 });
 
@@ -85,6 +106,14 @@ const otelMock = jest.requireMock("./OTelContext") as {
     { info: jest.Mock; warn: jest.Mock; error: jest.Mock }
   >;
   __histograms: Record<string, { record: jest.Mock }>;
+  __spans: {
+    name: string;
+    parent: unknown;
+    attributes: Record<string, unknown>;
+    end: jest.Mock;
+    setAttribute: jest.Mock;
+    recordException: jest.Mock;
+  }[];
 };
 const moduleLoggers = otelMock.__moduleLoggers;
 const baseCliAgentLogInfo = moduleLoggers["cli-agent"].info;
@@ -177,6 +206,7 @@ describe("BaseCliAgent", () => {
   beforeEach(() => {
     MockedRunCli.mockReset();
     MockedRunCli.mockResolvedValue({ stdout: "CLI reply\n", stderr: "" });
+    otelMock.__spans.length = 0;
     // The skills listing cache is module-global: start every test cold.
     invalidateSkillsCache();
     (fse.readdir as unknown as jest.Mock).mockClear();
@@ -464,6 +494,122 @@ describe("BaseCliAgent", () => {
       const { options } = lastCall();
       expect(options.abortSignal).toBe(controller.signal);
     });
+
+    it("passes the resolved task timeout to the CLI invocation", async () => {
+      await agent.performTask(
+        buildTask(),
+        path.join(dataDir, "tasks", "task-1-Agent.md"),
+        { timeoutSeconds: 60 },
+      );
+
+      expect(lastCall().options.timeout).toBe(60_000);
+    });
+
+    it("caps the CLI timeout by the remaining shared deadline", async () => {
+      const nowSpy = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        await agent.performTask(
+          buildTask(),
+          path.join(dataDir, "tasks", "task-1-Agent.md"),
+          { timeoutSeconds: 600, deadlineMs: 1_005_000 },
+        );
+
+        expect(lastCall().options.timeout).toBe(5_000);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("does not spawn the CLI when the shared deadline has already passed", async () => {
+      const nowSpy = jest.spyOn(Date, "now").mockReturnValue(1_000_000);
+      try {
+        await expect(
+          agent.performTask(
+            buildTask(),
+            path.join(dataDir, "tasks", "task-1-Agent.md"),
+            { timeoutSeconds: 600, deadlineMs: 999_000 },
+          ),
+        ).rejects.toThrow("Test CLI task execution timed out");
+      } finally {
+        nowSpy.mockRestore();
+      }
+
+      expect(MockedRunCli).not.toHaveBeenCalled();
+      expect(
+        otelMock.__histograms["session.duration"].record,
+      ).toHaveBeenCalledWith(expect.any(Number), {
+        agent: "test",
+        model: "auto",
+        status: "timeout",
+      });
+      const cliRun = otelMock.__spans.find((span) =>
+        span.name.endsWith(".cli-run"),
+      );
+      expect(cliRun?.attributes.outcome).toBe("timeout");
+      expect(cliRun?.end).toHaveBeenCalledTimes(1);
+    });
+
+    it("rethrows a killed CLI run as CliTimeoutError and records a timeout session", async () => {
+      MockedRunCli.mockRejectedValueOnce(
+        Object.assign(new Error("killed"), { killed: true }),
+      );
+
+      const error = await agent
+        .performTask(buildTask(), path.join(dataDir, "tasks", "task-1-Agent.md"), {
+          timeoutSeconds: 60,
+        })
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(CliTimeoutError);
+      expect((error as Error).message).toBe(
+        "Test CLI task execution timed out after 60 seconds",
+      );
+      expect(
+        otelMock.__histograms["session.duration"].record,
+      ).toHaveBeenCalledWith(expect.any(Number), {
+        agent: "test",
+        model: "auto",
+        status: "timeout",
+      });
+    });
+
+    it("creates prepare, cli-run and collect-reply child spans with outcome attributes", async () => {
+      await agent.performTask(
+        buildTask(),
+        path.join(dataDir, "tasks", "task-1-Agent.md"),
+        { model: "task-model" },
+      );
+
+      const spans = otelMock.__spans;
+      expect(spans.map((span) => span.name)).toEqual([
+        "test-client.perform-task",
+        "test-client.perform-task.prepare",
+        "test-client.perform-task.cli-run",
+        "test-client.perform-task.collect-reply",
+      ]);
+      const root = spans[0];
+      for (const stage of ["prepare", "cli-run", "collect-reply"]) {
+        const span = spans.find(
+          (candidate) => candidate.name === `test-client.perform-task.${stage}`,
+        );
+        expect(span?.parent).toBe(root);
+        expect(span?.end).toHaveBeenCalledTimes(1);
+      }
+      expect(root?.attributes).toEqual({
+        agent: "test",
+        model: "task-model",
+        timeout_seconds: 3600,
+        outcome: "success",
+      });
+      const cliRun = spans.find((span) => span.name.endsWith(".cli-run"));
+      expect(cliRun?.attributes).toEqual({
+        agent: "test",
+        model: "task-model",
+        timeout_seconds: 3600,
+        outcome: "success",
+      });
+      expect(root?.end).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("model listing cache", () => {
@@ -671,6 +817,59 @@ describe("BaseCliAgent", () => {
         model: "auto",
         status: "error",
       });
+      const root = otelMock.__spans.find(
+        (span) => span.name === "test-client.perform-task",
+      );
+      expect(root?.attributes.outcome).toBe("error");
+    });
+  });
+
+  describe("resolveTaskTimeoutSeconds", () => {
+    const withTimeout = (timeout: number): Config => {
+      const config = new Config();
+      config.TASK_TIMEOUT = timeout;
+      return config;
+    };
+
+    it("resolves the action timeout, then the actions default, then TASK_TIMEOUT", () => {
+      expect(
+        resolveTaskTimeoutSeconds(
+          withTimeout(1800),
+          { ...agentActions, defaultTimeout: 7200 },
+          { timeout: 60 },
+        ),
+      ).toBe(60);
+      expect(
+        resolveTaskTimeoutSeconds(
+          withTimeout(1800),
+          { ...agentActions, defaultTimeout: 7200 },
+          { timeout: null },
+        ),
+      ).toBe(7200);
+      expect(
+        resolveTaskTimeoutSeconds(
+          withTimeout(1800),
+          { ...agentActions, defaultTimeout: null },
+          null,
+        ),
+      ).toBe(1800);
+    });
+
+    it("falls back to the built-in default when no configured value is valid", () => {
+      expect(
+        resolveTaskTimeoutSeconds(
+          withTimeout(0),
+          { ...agentActions, defaultTimeout: null },
+          { timeout: null },
+        ),
+      ).toBe(3600);
+      expect(
+        resolveTaskTimeoutSeconds(
+          withTimeout(1800),
+          { ...agentActions, defaultTimeout: 7200 },
+          { timeout: 2147484 },
+        ),
+      ).toBe(7200);
     });
   });
 

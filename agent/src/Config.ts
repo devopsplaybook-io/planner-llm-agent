@@ -18,6 +18,15 @@ export const DEFAULT_TASK_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_AGENT_NOTE_INTERVAL = 86400;
 export const DEFAULT_AGENT_CONFIG_SYNC_INTERVAL = 300;
 
+// Reference data (agent user and project catalog) cache lifetime: a project
+// added or renamed becomes visible within this delay, while the per-poll
+// reference calls stay rare.
+export const DEFAULT_PLANNER_REFERENCE_TTL_SECONDS = 300;
+
+// Done tasks older than this many days are omitted from the assigned-task
+// poll (0 disables the filter); non-Done tasks are always returned.
+export const DEFAULT_TASK_DONE_SINCE_DAYS = 7;
+
 // Status that satisfies a task dependency: status names are project-defined,
 // so it is configurable and validated against the project catalogs.
 export const DEFAULT_DEPENDENCY_SATISFIED_STATUS = "Done";
@@ -51,8 +60,14 @@ export class Config {
   public AGENT_ACTIONS_FILE: string;
   public PLANNER_URL: string;
   public PLANNER_API_KEY: string;
+  // Lifetime in seconds of the Planner reference data cache (the agent user
+  // and the visible project catalog).
+  public PLANNER_REFERENCE_TTL: number;
   public TASK_POLLING_INTERVAL: number;
   public TASK_POLLING_MAX_INTERVAL: number;
+  // Days of Done tasks kept in the assigned-task poll; 0 disables the filter
+  // (Done tasks older than the cutoff are omitted, non-Done always kept).
+  public TASK_DONE_SINCE_DAYS: number;
   public TASK_STATUS_CLEANUP: string;
   // Status name that satisfies a task dependency (a dependency whose status
   // is not this one still blocks the dependent task).
@@ -142,10 +157,12 @@ export class Config {
     this.AGENT_ACTIONS_FILE = "/etc/planner/llm-agent.yaml";
     this.PLANNER_URL = "http://localhost:8080";
     this.PLANNER_API_KEY = "";
+    this.PLANNER_REFERENCE_TTL = DEFAULT_PLANNER_REFERENCE_TTL_SECONDS;
     this.TASK_POLLING_INTERVAL = 60;
     // Adaptive polling ceiling: the polling interval doubles after every
     // consecutive idle poll, up to this many seconds.
     this.TASK_POLLING_MAX_INTERVAL = 300;
+    this.TASK_DONE_SINCE_DAYS = DEFAULT_TASK_DONE_SINCE_DAYS;
     this.TASK_STATUS_CLEANUP = "Done";
     this.TASK_DEPENDENCY_SATISFIED_STATUS = DEFAULT_DEPENDENCY_SATISFIED_STATUS;
     this.TASK_MAX_PARALLEL = 1;
@@ -252,12 +269,20 @@ export class Config {
     if (config.PLANNER_API_KEY) {
       this.PLANNER_API_KEY = config.PLANNER_API_KEY as string;
     }
+    if (config.PLANNER_REFERENCE_TTL !== undefined) {
+      this.PLANNER_REFERENCE_TTL = config.PLANNER_REFERENCE_TTL as number;
+    }
     if (config.TASK_POLLING_INTERVAL) {
       this.TASK_POLLING_INTERVAL = config.TASK_POLLING_INTERVAL as number;
     }
     if (config.TASK_POLLING_MAX_INTERVAL) {
       this.TASK_POLLING_MAX_INTERVAL =
         config.TASK_POLLING_MAX_INTERVAL as number;
+    }
+    // Explicit 0 disables the Done-task filter: it is a valid configured
+    // value.
+    if (config.TASK_DONE_SINCE_DAYS !== undefined) {
+      this.TASK_DONE_SINCE_DAYS = config.TASK_DONE_SINCE_DAYS as number;
     }
     if (config.TASK_STATUS_CLEANUP) {
       this.TASK_STATUS_CLEANUP = config.TASK_STATUS_CLEANUP as string;
@@ -432,6 +457,9 @@ export class Config {
     if (process.env.PLANNER_API_KEY) {
       this.PLANNER_API_KEY = process.env.PLANNER_API_KEY;
     }
+    if (process.env.PLANNER_REFERENCE_TTL) {
+      this.PLANNER_REFERENCE_TTL = parseInt(process.env.PLANNER_REFERENCE_TTL);
+    }
     if (process.env.TASK_POLLING_INTERVAL) {
       this.TASK_POLLING_INTERVAL = parseInt(process.env.TASK_POLLING_INTERVAL);
     }
@@ -439,6 +467,9 @@ export class Config {
       this.TASK_POLLING_MAX_INTERVAL = parseInt(
         process.env.TASK_POLLING_MAX_INTERVAL,
       );
+    }
+    if (process.env.TASK_DONE_SINCE_DAYS !== undefined) {
+      this.TASK_DONE_SINCE_DAYS = parseInt(process.env.TASK_DONE_SINCE_DAYS);
     }
     if (process.env.TASK_STATUS_CLEANUP) {
       this.TASK_STATUS_CLEANUP = process.env.TASK_STATUS_CLEANUP;
@@ -630,6 +661,26 @@ export class Config {
     ) {
       errors.push(
         `TASK_POLLING_INTERVAL must be a positive integer of at most ${MAX_DELAY_SECONDS} seconds (current value: '${this.TASK_POLLING_INTERVAL}')`,
+      );
+    }
+
+    if (
+      !Number.isInteger(this.PLANNER_REFERENCE_TTL) ||
+      this.PLANNER_REFERENCE_TTL <= 0 ||
+      this.PLANNER_REFERENCE_TTL > MAX_DELAY_SECONDS
+    ) {
+      errors.push(
+        `PLANNER_REFERENCE_TTL must be a positive integer of at most ${MAX_DELAY_SECONDS} seconds (current value: '${this.PLANNER_REFERENCE_TTL}')`,
+      );
+    }
+
+    if (
+      !Number.isInteger(this.TASK_DONE_SINCE_DAYS) ||
+      this.TASK_DONE_SINCE_DAYS < 0 ||
+      this.TASK_DONE_SINCE_DAYS > 3650
+    ) {
+      errors.push(
+        `TASK_DONE_SINCE_DAYS must be a non-negative integer of at most 3650 days (0 disables the filter) (current value: '${this.TASK_DONE_SINCE_DAYS}')`,
       );
     }
 

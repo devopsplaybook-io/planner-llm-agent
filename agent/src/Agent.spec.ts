@@ -653,6 +653,8 @@ describe("Agent", () => {
     expect(mockPlanner.listAssignedTasks).toHaveBeenCalledWith(
       { id: "user-1", name: "Test User" },
       ["proj-web", "proj-docs"],
+      undefined,
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
     );
   });
 
@@ -666,6 +668,8 @@ describe("Agent", () => {
     expect(mockPlanner.listAssignedTasks).toHaveBeenCalledWith(
       { id: "user-1", name: "Test User" },
       undefined,
+      undefined,
+      expect.any(String),
     );
   });
 
@@ -696,6 +700,87 @@ describe("Agent", () => {
 
     expect(mockPlanner.listAssignedTasks).toHaveBeenCalledWith(
       { id: "user-1", name: "Test User" },
+      undefined,
+      undefined,
+      expect.any(String),
+    );
+  });
+
+  it("should pass the doneSince cutoff of TASK_DONE_SINCE_DAYS days to the task list", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-12-26T12:00:00.000Z"));
+    config.TASK_DONE_SINCE_DAYS = 3;
+    mockPlannerTasks([]);
+    const agent = createAgent();
+    agent.start();
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(mockPlanner.listAssignedTasks).toHaveBeenCalledWith(
+      { id: "user-1", name: "Test User" },
+      undefined,
+      undefined,
+      "2026-12-23T12:00:00.000Z",
+    );
+  });
+
+  it("should omit the doneSince filter when TASK_DONE_SINCE_DAYS is 0", async () => {
+    jest.useFakeTimers();
+    config.TASK_DONE_SINCE_DAYS = 0;
+    mockPlannerTasks([]);
+    const agent = createAgent();
+    agent.start();
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(mockPlanner.listAssignedTasks).toHaveBeenCalledWith(
+      { id: "user-1", name: "Test User" },
+      undefined,
+      undefined,
+      undefined,
+    );
+  });
+
+  it("should omit the doneSince filter when TASK_DONE_SINCE_DAYS is invalid", async () => {
+    jest.useFakeTimers();
+    config.TASK_DONE_SINCE_DAYS = -1;
+    mockPlannerTasks([]);
+    const agent = createAgent();
+    agent.start();
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(mockPlanner.listAssignedTasks).toHaveBeenCalledWith(
+      { id: "user-1", name: "Test User" },
+      undefined,
+      undefined,
+      undefined,
+    );
+  });
+
+  it("should omit the doneSince filter when an action starts in Done", async () => {
+    jest.useFakeTimers();
+    mockPlannerTasks([]);
+    const agent = createAgent({
+      defaultModel: "",
+      defaultTimeout: null,
+      actions: [
+        {
+          project: "",
+          statusStart: "Done",
+          statusEnd: "Archived",
+          trigger: "status",
+          model: "",
+          instruction: "",
+          timeout: null,
+          weight: null,
+        },
+      ],
+    });
+    agent.start();
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(mockPlanner.listAssignedTasks).toHaveBeenCalledWith(
+      { id: "user-1", name: "Test User" },
+      undefined,
+      undefined,
       undefined,
     );
   });
@@ -1525,6 +1610,109 @@ describe("Agent", () => {
     );
     expect(failureComment).toContain("Fallback error:");
     expect(failureComment).toContain("Primary error:");
+    agent.stop();
+  });
+
+  it("should pass the same deadline to the fallback run", async () => {
+    mockPlannerTasks([
+      {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [],
+        attachments: [],
+      },
+    ]);
+    let primaryDeadline: number | undefined;
+    mockQoder.performTask
+      .mockImplementationOnce(async (_task: unknown, _notes: unknown, options: TaskOptions) => {
+        primaryDeadline = options.deadlineMs;
+        throw new Error("primary boom");
+      })
+      .mockResolvedValueOnce("Recovered with the fallback model");
+
+    const actions: AgentActionsConfig = {
+      defaultModel: "",
+      defaultTimeout: null,
+      actions: [
+        {
+          project: "",
+          statusStart: "To Do",
+          statusEnd: "Done",
+          trigger: "status",
+          model: "DeepSeek-Flash",
+          fallbackModel: "GLM-5.3-Flash",
+          instruction: "",
+          timeout: 1800,
+          weight: null,
+        },
+      ],
+    };
+    const agent = createAgent(actions);
+    agent.start();
+    await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
+
+    expect(mockQoder.performTask).toHaveBeenCalledTimes(2);
+    const fallbackOptions = mockQoder.performTask.mock.calls[1]![2] as TaskOptions;
+    expect(primaryDeadline).toBeDefined();
+    expect(fallbackOptions.deadlineMs).toBe(primaryDeadline);
+    expect(fallbackOptions.timeoutSeconds).toBe(1800);
+    agent.stop();
+  });
+
+  it("should skip the fallback when the task timeout budget is exhausted", async () => {
+    mockPlannerTasks([
+      {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [],
+        attachments: [],
+      },
+    ]);
+    // The primary run consumes the whole budget before failing.
+    mockQoder.performTask.mockImplementationOnce(
+      async (_task: unknown, _notes: unknown, options: TaskOptions) => {
+        options.deadlineMs = Date.now() - 500;
+        throw new Error("primary boom");
+      },
+    );
+
+    const actions: AgentActionsConfig = {
+      defaultModel: "",
+      defaultTimeout: null,
+      actions: [
+        {
+          project: "",
+          statusStart: "To Do",
+          statusEnd: "Done",
+          trigger: "status",
+          model: "DeepSeek-Flash",
+          fallbackModel: "GLM-5.3-Flash",
+          instruction: "",
+          timeout: 1800,
+          weight: null,
+        },
+      ],
+    };
+    const agent = createAgent(actions);
+    agent.start();
+    await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
+
+    expect(mockQoder.performTask).toHaveBeenCalledTimes(1);
+    expect(mockPlanner.updateTaskStatus).toHaveBeenCalledWith(TASK_1, "Done");
+    const failureComment = mockPlanner.addTaskComment.mock.calls
+      .map((call) => call[1] as string)
+      .find((text) => text.includes("Task processing failed:"));
+    expect(failureComment).toContain("primary boom");
+    expect(failureComment).not.toContain("fallback agent");
+    expect(
+      consoleLines().some((line) =>
+        line.includes("skipped: task timeout budget exhausted"),
+      ),
+    ).toBe(true);
     agent.stop();
   });
 
@@ -3218,6 +3406,58 @@ describe("Agent", () => {
     agent.stop();
   });
 
+  it("should set the shared task deadline from the resolved timeout", async () => {
+    mockPlanner.listProjects.mockResolvedValue([
+      { id: "p1", name: "Web", description: "" },
+    ]);
+    mockPlanner.listAssignedTasks.mockResolvedValue([
+      {
+        id: TASK_1,
+        projectId: "p1",
+        title: "Implement feature",
+        status: "To Do",
+        description: "",
+        comments: [],
+        attachments: [],
+      },
+    ]);
+    let received: TaskOptions | undefined;
+    let calledAt = 0;
+    mockQoder.performTask.mockImplementation(
+      async (_task: unknown, _notesFile: unknown, options: TaskOptions) => {
+        received = options;
+        calledAt = Date.now();
+        return "Done";
+      },
+    );
+
+    const agent = createAgent({
+      defaultModel: "",
+      defaultTimeout: null,
+      actions: [
+        {
+          project: "Web",
+          statusStart: "To Do",
+          statusEnd: "Done",
+          trigger: "status",
+          model: "",
+          instruction: "",
+          timeout: 1800,
+          weight: null,
+        },
+      ],
+    });
+    agent.start();
+    await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
+
+    expect(received?.timeoutSeconds).toBe(1800);
+    expect(received?.deadlineMs).toBeDefined();
+    const remaining = (received?.deadlineMs ?? 0) - calledAt;
+    expect(remaining).toBeLessThanOrEqual(1800 * 1000);
+    expect(remaining).toBeGreaterThan(1800 * 1000 - 5000);
+    agent.stop();
+  });
+
   it("should fetch the projects when a task is processed so the notes carry the project info", async () => {
     mockPlanner.listAssignedTasks.mockResolvedValue([
       {
@@ -4435,9 +4675,14 @@ describe("Agent", () => {
     await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
 
     expect(mockQoder.performTask).toHaveBeenCalledTimes(2);
+    const firstOptions = mockQoder.performTask.mock.calls[0]![2] as {
+      deadlineMs?: number;
+    };
     const secondOptions = mockQoder.performTask.mock.calls[1]![2] as {
       instruction: string;
+      deadlineMs?: number;
     };
+    expect(secondOptions.deadlineMs).toBe(firstOptions.deadlineMs);
     expect(secondOptions.instruction).toContain(
       "New comments were posted on this task after your previous run",
     );
@@ -4453,6 +4698,66 @@ describe("Agent", () => {
     );
     expect(mockPlanner.updateTaskStatus).toHaveBeenCalledTimes(1);
     expect(mockPlanner.updateTaskStatus).toHaveBeenCalledWith(TASK_1, "Done");
+    agent.stop();
+  });
+
+  it("should skip the adjustment round when the task timeout budget is exhausted", async () => {
+    config.TASK_ADJUSTMENT_MAX_ROUNDS = 2;
+    mockPlannerTasks([
+      {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [],
+        attachments: [],
+      },
+    ]);
+    // A human comment arrives while the run consumes the whole budget.
+    mockPlanner.getTask.mockResolvedValue({
+      id: TASK_1,
+      projectId: "",
+      title: "Implement feature",
+      status: "To Do",
+      priority: "medium",
+      description: "Add a feature",
+      dateUpdated: "2026-10-15T01:00:00.000Z",
+      comments: [
+        {
+          id: "comment-new",
+          userId: "user-2",
+          userName: "Alice",
+          text: "Please also update the docs",
+          dateCreated: "2026-10-15T00:30:00.000Z",
+        },
+      ],
+      attachments: [],
+      dependencies: [],
+    });
+    mockQoder.performTask.mockImplementationOnce(
+      async (_task: unknown, _notes: unknown, options: TaskOptions) => {
+        options.deadlineMs = Date.now() - 500;
+        return "First run summary";
+      },
+    );
+
+    const agent = createAgent();
+    agent.start();
+    await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
+
+    expect(mockQoder.performTask).toHaveBeenCalledTimes(1);
+    expect(mockPlanner.addTaskComment).toHaveBeenCalledWith(
+      TASK_1,
+      "First run summary",
+    );
+    expect(mockPlanner.updateTaskStatus).toHaveBeenCalledWith(TASK_1, "Done");
+    expect(
+      consoleLines().some((line) =>
+        line.includes(
+          "after the task timeout budget was exhausted: finalizing with the current summary",
+        ),
+      ),
+    ).toBe(true);
     agent.stop();
   });
 

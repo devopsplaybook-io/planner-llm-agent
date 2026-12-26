@@ -6,16 +6,20 @@ const logger = OTelLogger().createModuleLogger("cli-agent");
 // Task execution options coming from the matching action of the agent
 // actions configuration: the model is the action model or the actions
 // default model, the instruction is prepended to the task information and
-// the timeout is the effective task timeout in seconds (action timeout,
+// the timeout is the total budget of the task run in seconds (action timeout,
 // then actions default.timeout; missing values fall back to the global
-// TASK_TIMEOUT configuration). The cwd is the per-task working directory
-// (each task runs in its own directory so parallel tasks never share one).
-// Aborting the signal kills the CLI execution (the whole process group):
-// used by the per-task cancel (see the Agent status_abort handling).
+// TASK_TIMEOUT configuration), shared by all CLI passes (primary, fallback
+// and adjustment rounds). The deadlineMs is the absolute epoch deadline of
+// that budget: each CLI call only gets the remaining time. The cwd is the
+// per-task working directory (each task runs in its own directory so parallel
+// tasks never share one). Aborting the signal kills the CLI execution (the
+// whole process group): used by the per-task cancel (see the Agent
+// status_abort handling).
 export interface TaskOptions {
   model?: string;
   instruction?: string;
   timeoutSeconds?: number;
+  deadlineMs?: number;
   cwd?: string;
   abortSignal?: AbortSignal;
 }

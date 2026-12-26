@@ -11,6 +11,7 @@ const {
 const ENV_VARIABLE_PREFIXES = [
   "AGENT_",
   "TASK_",
+  "PLANNER_",
   "QODER_",
   "CLAUDE_",
   "COPILOT_",
