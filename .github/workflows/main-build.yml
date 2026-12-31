@@ -10,7 +10,7 @@ jobs:
   merge-build:
     # Pinned to a commit SHA so the build cannot change under the release.
     # Refresh with: gh api repos/devopsplaybook-io/common-utils/commits/main --jq .sha
-    uses: devopsplaybook-io/common-utils/.github/workflows/reusable-merge-build.yml@67516ebd64bb3d4fcc5117941675254ba44aa9b9
+    uses: devopsplaybook-io/common-utils/.github/workflows/reusable-merge-build.yml@ba0cf4cc9ad025b3e00164ae78f86c41f2774f7d
     with:
       node_app_directories: '["agent"]'
     secrets:
