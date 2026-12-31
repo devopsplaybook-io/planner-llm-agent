@@ -47,7 +47,7 @@ RUN apt-get update && \
 
 # NodeJS (official tarball: version pinned, checksum verified against the
 # SHASUMS256.txt of the same versioned directory)
-ARG NODE_VERSION=26.15.0
+ARG NODE_VERSION=26.15.1
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
       amd64) NODE_ARCH=x64 ;; \
@@ -74,7 +74,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o 
 
 # Kubernetes CLI (version pinned, checksum verified against the vendor
 # .sha256 published next to the binary)
-ARG KUBECTL_VERSION=v1.37.4
+ARG KUBECTL_VERSION=v1.38.0
 RUN ARCH=$(dpkg --print-architecture) && \
     curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl && \
     curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl.sha256" -o /tmp/kubectl.sha256 && \
@@ -127,8 +127,8 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 
 # Rust (rustup-init from the pinned release archive, vendor .sha256 verified;
 # toolchain pinned for reproducible builds)
-ARG RUSTUP_VERSION=1.29.3
-ARG RUST_TOOLCHAIN=1.100.1
+ARG RUSTUP_VERSION=1.29.4
+ARG RUST_TOOLCHAIN=1.101.0
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:${PATH}"
@@ -148,11 +148,11 @@ RUN RUSTUP_ARCH=$(case "$(dpkg --print-architecture)" in \
 # default, the others are selected with AGENT_CLI: claude-code, copilot-cli,
 # codex, gemini-cli)
 RUN npm install -g \
-      @qoder-ai/qodercli@1.1.112 \
-      @anthropic-ai/claude-code@2.1.347 \
-      @github/copilot@1.0.126 \
-      @openai/codex@0.177.4 \
-      @google/gemini-cli@0.73.0
+      @qoder-ai/qodercli@1.2.9 \
+      @anthropic-ai/claude-code@2.1.358 \
+      @github/copilot@1.0.129 \
+      @openai/codex@0.180.0 \
+      @google/gemini-cli@0.74.1
 
 # Clean-environment command runner (strips the agent's integration env and
 # terminates the command's process group on exit, signal or timeout)
