@@ -13,6 +13,18 @@ export const DEFAULT_TASK_TIMEOUT_SECONDS = 3600;
 // Attachments larger than this are skipped (0 disables the cap).
 export const DEFAULT_TASK_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 
+// Workspace hygiene defaults (see WorkspaceCleanup.ts and the README
+// "Workspace hygiene" section): stale temporary clones under TMP_DIR and
+// comment-mode working directories older than 24 hours, or comment-mode
+// working directories above 512 MiB, are pruned by an hourly sweep; 0
+// disables each limit (the sweep itself is disabled by
+// WORKSPACE_CLEANUP_INTERVAL=0).
+export const DEFAULT_TMP_DIR_MAX_AGE_HOURS = 24;
+export const DEFAULT_TASK_WORK_DIR_MAX_AGE_HOURS = 24;
+export const DEFAULT_TASK_WORK_DIR_MAX_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_WORKSPACE_CLEANUP_INTERVAL = 3600;
+export const MAX_WORKSPACE_MAX_AGE_HOURS = 8760;
+
 // Defaults of the two reloadable timers, also the fallback for an invalid
 // hot-reloaded interval.
 export const DEFAULT_AGENT_NOTE_INTERVAL = 86400;
@@ -83,6 +95,14 @@ export class Config {
   // Maximum size of one task attachment downloaded from Planner, in bytes;
   // 0 disables the cap (see the README).
   public TASK_ATTACHMENT_MAX_BYTES: number;
+  // Workspace hygiene: age limit of stale temporary clones under TMP_DIR
+  // and of comment-mode task work directories, size cap of those work
+  // directories, and interval of the pruning sweep (seconds); 0 disables
+  // each limit (see WorkspaceCleanup.ts).
+  public TMP_DIR_MAX_AGE_HOURS: number;
+  public TASK_WORK_DIR_MAX_AGE_HOURS: number;
+  public TASK_WORK_DIR_MAX_BYTES: number;
+  public WORKSPACE_CLEANUP_INTERVAL: number;
   // Agent-managed task labels: a transient running label and the model/CLI
   // provenance labels accumulated across runs (see README).
   public TASK_LABELS: boolean;
@@ -175,6 +195,10 @@ export class Config {
     // Progress heartbeats are opt-in: 0 posts no periodic comment.
     this.TASK_PROGRESS_COMMENT_INTERVAL = 0;
     this.TASK_ATTACHMENT_MAX_BYTES = DEFAULT_TASK_ATTACHMENT_MAX_BYTES;
+    this.TMP_DIR_MAX_AGE_HOURS = DEFAULT_TMP_DIR_MAX_AGE_HOURS;
+    this.TASK_WORK_DIR_MAX_AGE_HOURS = DEFAULT_TASK_WORK_DIR_MAX_AGE_HOURS;
+    this.TASK_WORK_DIR_MAX_BYTES = DEFAULT_TASK_WORK_DIR_MAX_BYTES;
+    this.WORKSPACE_CLEANUP_INTERVAL = DEFAULT_WORKSPACE_CLEANUP_INTERVAL;
     this.TASK_LABELS = true;
     this.TASK_RUNNING_LABEL = "agent:running";
     this.TASK_MODEL_LABEL_PREFIX = "model:";
@@ -317,6 +341,21 @@ export class Config {
     if (config.TASK_ATTACHMENT_MAX_BYTES !== undefined) {
       this.TASK_ATTACHMENT_MAX_BYTES =
         config.TASK_ATTACHMENT_MAX_BYTES as number;
+    }
+    // Workspace hygiene: an explicit 0 disables each limit/sweep.
+    if (config.TMP_DIR_MAX_AGE_HOURS !== undefined) {
+      this.TMP_DIR_MAX_AGE_HOURS = config.TMP_DIR_MAX_AGE_HOURS as number;
+    }
+    if (config.TASK_WORK_DIR_MAX_AGE_HOURS !== undefined) {
+      this.TASK_WORK_DIR_MAX_AGE_HOURS =
+        config.TASK_WORK_DIR_MAX_AGE_HOURS as number;
+    }
+    if (config.TASK_WORK_DIR_MAX_BYTES !== undefined) {
+      this.TASK_WORK_DIR_MAX_BYTES = config.TASK_WORK_DIR_MAX_BYTES as number;
+    }
+    if (config.WORKSPACE_CLEANUP_INTERVAL !== undefined) {
+      this.WORKSPACE_CLEANUP_INTERVAL =
+        config.WORKSPACE_CLEANUP_INTERVAL as number;
     }
     if (config.TASK_LABELS !== undefined) {
       this.TASK_LABELS = config.TASK_LABELS === true;
@@ -506,6 +545,30 @@ export class Config {
     if (process.env.TASK_ATTACHMENT_MAX_BYTES) {
       this.TASK_ATTACHMENT_MAX_BYTES = parseInt(
         process.env.TASK_ATTACHMENT_MAX_BYTES,
+        10,
+      );
+    }
+    if (process.env.TMP_DIR_MAX_AGE_HOURS !== undefined) {
+      this.TMP_DIR_MAX_AGE_HOURS = parseInt(
+        process.env.TMP_DIR_MAX_AGE_HOURS,
+        10,
+      );
+    }
+    if (process.env.TASK_WORK_DIR_MAX_AGE_HOURS !== undefined) {
+      this.TASK_WORK_DIR_MAX_AGE_HOURS = parseInt(
+        process.env.TASK_WORK_DIR_MAX_AGE_HOURS,
+        10,
+      );
+    }
+    if (process.env.TASK_WORK_DIR_MAX_BYTES !== undefined) {
+      this.TASK_WORK_DIR_MAX_BYTES = parseInt(
+        process.env.TASK_WORK_DIR_MAX_BYTES,
+        10,
+      );
+    }
+    if (process.env.WORKSPACE_CLEANUP_INTERVAL !== undefined) {
+      this.WORKSPACE_CLEANUP_INTERVAL = parseInt(
+        process.env.WORKSPACE_CLEANUP_INTERVAL,
         10,
       );
     }
@@ -761,6 +824,45 @@ export class Config {
       );
     }
 
+    if (
+      !Number.isInteger(this.TMP_DIR_MAX_AGE_HOURS) ||
+      this.TMP_DIR_MAX_AGE_HOURS < 0 ||
+      this.TMP_DIR_MAX_AGE_HOURS > MAX_WORKSPACE_MAX_AGE_HOURS
+    ) {
+      errors.push(
+        `TMP_DIR_MAX_AGE_HOURS must be a non-negative integer of at most ${MAX_WORKSPACE_MAX_AGE_HOURS} hours (0 disables the temporary-directory pruning) (current value: '${this.TMP_DIR_MAX_AGE_HOURS}')`,
+      );
+    }
+
+    if (
+      !Number.isInteger(this.TASK_WORK_DIR_MAX_AGE_HOURS) ||
+      this.TASK_WORK_DIR_MAX_AGE_HOURS < 0 ||
+      this.TASK_WORK_DIR_MAX_AGE_HOURS > MAX_WORKSPACE_MAX_AGE_HOURS
+    ) {
+      errors.push(
+        `TASK_WORK_DIR_MAX_AGE_HOURS must be a non-negative integer of at most ${MAX_WORKSPACE_MAX_AGE_HOURS} hours (0 disables the age pruning) (current value: '${this.TASK_WORK_DIR_MAX_AGE_HOURS}')`,
+      );
+    }
+
+    if (
+      !Number.isInteger(this.TASK_WORK_DIR_MAX_BYTES) ||
+      this.TASK_WORK_DIR_MAX_BYTES < 0
+    ) {
+      errors.push(
+        `TASK_WORK_DIR_MAX_BYTES must be a non-negative integer (0 disables the size cap) (current value: '${this.TASK_WORK_DIR_MAX_BYTES}')`,
+      );
+    }
+
+    if (
+      !Number.isInteger(this.WORKSPACE_CLEANUP_INTERVAL) ||
+      this.WORKSPACE_CLEANUP_INTERVAL < 0 ||
+      this.WORKSPACE_CLEANUP_INTERVAL > MAX_DELAY_SECONDS
+    ) {
+      errors.push(
+        `WORKSPACE_CLEANUP_INTERVAL must be a non-negative integer of at most ${MAX_DELAY_SECONDS} seconds (0 disables the periodic sweep) (current value: '${this.WORKSPACE_CLEANUP_INTERVAL}')`,
+      );
+    }
+
     // Agent-managed label names: the Planner stores names up to 100
     // characters and the labels filter uses the comma as separator. An
     // empty value disables the label/prefix, so only set values are checked.
@@ -1004,6 +1106,36 @@ export const GITHUB_ORGANIZATION_PATTERN = /^[A-Za-z0-9-]+$/;
 
 export function isValidGithubOrganization(value: string): boolean {
   return GITHUB_ORGANIZATION_PATTERN.test(value);
+}
+
+/**
+ * Hot-reloaded workspace hygiene values are not re-validated (validate()
+ * runs at startup only): invalid values fall back to the built-in default
+ * (0 stays a valid "disabled" value).
+ */
+export function resolveHours(value: unknown, fallbackHours: number): number {
+  return Number.isInteger(value) &&
+    (value as number) >= 0 &&
+    (value as number) <= MAX_WORKSPACE_MAX_AGE_HOURS
+    ? (value as number)
+    : fallbackHours;
+}
+
+export function resolveBytes(value: unknown, fallbackBytes: number): number {
+  return Number.isInteger(value) && (value as number) >= 0
+    ? (value as number)
+    : fallbackBytes;
+}
+
+export function resolveInterval(
+  value: unknown,
+  fallbackSeconds: number,
+): number {
+  return Number.isInteger(value) &&
+    (value as number) >= 0 &&
+    (value as number) <= MAX_DELAY_SECONDS
+    ? (value as number)
+    : fallbackSeconds;
 }
 
 /**

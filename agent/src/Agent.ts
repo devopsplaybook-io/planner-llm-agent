@@ -5,7 +5,18 @@ import {
   AgentActionsConfig,
   matchProjectPattern,
 } from "./AgentActions";
-import { Config, DEFAULT_DEPENDENCY_SATISFIED_STATUS, MAX_DELAY_SECONDS } from "./Config";
+import {
+  Config,
+  DEFAULT_DEPENDENCY_SATISFIED_STATUS,
+  DEFAULT_TASK_WORK_DIR_MAX_AGE_HOURS,
+  DEFAULT_TASK_WORK_DIR_MAX_BYTES,
+  DEFAULT_TMP_DIR_MAX_AGE_HOURS,
+  DEFAULT_WORKSPACE_CLEANUP_INTERVAL,
+  MAX_DELAY_SECONDS,
+  resolveBytes,
+  resolveHours,
+  resolveInterval,
+} from "./Config";
 import { writeJsonAtomic } from "./AtomicFile";
 import {
   PROCESSED_COMMENTS_MARKER_NONE,
@@ -59,6 +70,10 @@ import {
 } from "./Scheduler";
 import { TaskEvaluator } from "./TaskEvaluator";
 import { buildStatusWarnings, projectHasStatus } from "./StatusValidation";
+import {
+  listProcessWorkingDirs,
+  pruneWorkspaces,
+} from "./WorkspaceCleanup";
 
 const logger = OTelLogger().createModuleLogger("agent");
 
@@ -334,6 +349,12 @@ export class Agent {
   // end status): while a record exists the task is never picked again, and
   // only the finalization steps are retried — the CLI work is never re-run.
   private finalizationStore: FinalizationStore;
+  // Resolved task directories currently being processed: the workspace
+  // cleanup never prunes an active directory, any ancestor or descendant.
+  private activeWorkDirs = new Set<string>();
+  // Epoch ms of the last workspace cleanup sweep (0 = never ran yet, so the
+  // first poll prunes the backlog).
+  private lastWorkspaceCleanupAt = 0;
   // Single-flight guard: while a poll is still running (task selection,
   // utility-model evaluations or processing start), the next tick is
   // skipped, so tasks can never be registered twice (double-pick race).
@@ -593,17 +614,6 @@ export class Agent {
       }
       this.logRunningTasks();
       this.abortRequestedTasks(tasks);
-      if (actions.length === 0 || tasks.length === 0) {
-        this.queuedTasks = 0;
-        this.queuedTaskTitles = [];
-        return outcome;
-      }
-      // The project-bound actions match on the project names: the projects
-      // are loaded when any action needs them (the scoped fetch above
-      // already loaded them when every action is project-bound).
-      if (actions.some((action) => action.project.length > 0)) {
-        await loadProjects();
-      }
       // Only tasks matching an action are ready, and a task already being
       // processed is never picked again by a subsequent poll. The first
       // action in configuration order whose project pattern and start status
@@ -621,52 +631,76 @@ export class Agent {
       // by queue priority. The budget is shared by every action.
       const candidates: SchedulerPickless[] = [];
       const dependencyDeferrals: SchedulerDeferral[] = [];
-      const claimedTaskIds = new Set<string>();
-      for (const action of actions) {
-        for (const task of tasks) {
-          if (
-            !this.matchesAction(task, action, projects) ||
-            this.processingTasks.has(task.id) ||
-            // A task with a pending finalization completed already: only its
-            // Planner updates remain, never a new CLI execution.
-            this.finalizationStore.has(task.id) ||
-            claimedTaskIds.has(task.id)
-          ) {
-            continue;
-          }
-          // Taking the claim before the gates is what makes "the first
-          // matching action wins" hold whatever the trigger state: the gates
-          // only decide whether the owning action processes the task now.
-          claimedTaskIds.add(task.id);
-          // Comment-triggered actions only pick a task up when the
-          // conversation waits for the agent: zero comments (the
-          // description is the initial prompt), a last comment the agent
-          // did not author, or an agent summary whose processed-comments
-          // watermark is behind a newer human comment (a comment posted
-          // while the task was running). A conversation waiting for the
-          // user is not queued work, so the skip is silent (no deferral,
-          // no queue gauge entry). The predicate is evaluated over the data
-          // every poll already fetched, which makes the rule stateless and
-          // restart-safe.
-          if (
-            action.trigger === "comments" &&
-            !commentsPickupPending(task, this.agentUserId)
-          ) {
-            continue;
-          }
-          const blocking = blockingDependencies(
-            task,
-            this.dependencySatisfiedStatus(),
-          );
-          if (blocking.length > 0) {
-            dependencyDeferrals.push({
-              task,
-              reason: `dependency:${blocking[0].taskId}`,
-            });
-            continue;
-          }
-          candidates.push({ task, action });
+      // Tasks owned by a comment-triggered action: their work/ directory is
+      // bounded by the workspace cleanup; the documentation and attachments
+      // are kept.
+      const commentTaskIds: string[] = [];
+      if (actions.length > 0 && tasks.length > 0) {
+        // The project-bound actions match on the project names: the projects
+        // are loaded when any action needs them (the scoped fetch above
+        // already loaded them when every action is project-bound).
+        if (actions.some((action) => action.project.length > 0)) {
+          await loadProjects();
         }
+        const claimedTaskIds = new Set<string>();
+        for (const action of actions) {
+          for (const task of tasks) {
+            if (
+              !this.matchesAction(task, action, projects) ||
+              this.processingTasks.has(task.id) ||
+              // A task with a pending finalization completed already: only its
+              // Planner updates remain, never a new CLI execution.
+              this.finalizationStore.has(task.id) ||
+              claimedTaskIds.has(task.id)
+            ) {
+              continue;
+            }
+            // Taking the claim before the gates is what makes "the first
+            // matching action wins" hold whatever the trigger state: the gates
+            // only decide whether the owning action processes the task now.
+            claimedTaskIds.add(task.id);
+            if (action.trigger === "comments") {
+              commentTaskIds.push(task.id);
+            }
+            // Comment-triggered actions only pick a task up when the
+            // conversation waits for the agent: zero comments (the
+            // description is the initial prompt), a last comment the agent
+            // did not author, or an agent summary whose processed-comments
+            // watermark is behind a newer human comment (a comment posted
+            // while the task was running). A conversation waiting for the
+            // user is not queued work, so the skip is silent (no deferral,
+            // no queue gauge entry). The predicate is evaluated over the data
+            // every poll already fetched, which makes the rule stateless and
+            // restart-safe.
+            if (
+              action.trigger === "comments" &&
+              !commentsPickupPending(task, this.agentUserId)
+            ) {
+              continue;
+            }
+            const blocking = blockingDependencies(
+              task,
+              this.dependencySatisfiedStatus(),
+            );
+            if (blocking.length > 0) {
+              dependencyDeferrals.push({
+                task,
+                reason: `dependency:${blocking[0].taskId}`,
+              });
+              continue;
+            }
+            candidates.push({ task, action });
+          }
+        }
+      }
+      // The workspace cleanup sweep runs once per poll (whether or not there
+      // is work) before the picks of this poll start; it never fails the
+      // poll.
+      await this.maybeCleanupWorkspaces(commentTaskIds);
+      if (actions.length === 0 || tasks.length === 0) {
+        this.queuedTasks = 0;
+        this.queuedTaskTitles = [];
+        return outcome;
       }
       if (candidates.length === 0 && dependencyDeferrals.length === 0) {
         this.queuedTasks = 0;
@@ -714,6 +748,76 @@ export class Agent {
       await this.retryDueFinalizations();
     }
     return outcome;
+  }
+
+  // Throttled workspace hygiene sweep: prunes stale temporary clones under
+  // TMP_DIR and prunes or caps the work/ directories of comment-mode tasks
+  // (see WorkspaceCleanup.ts and the README "Workspace hygiene" section).
+  // The interval is read live (hot reload); 0 disables the sweep and an
+  // invalid value falls back to the built-in default. The error handling
+  // guarantees a cleanup failure never fails the poll.
+  private async maybeCleanupWorkspaces(
+    commentTaskIds: string[],
+  ): Promise<void> {
+    const intervalSeconds = resolveInterval(
+      this.config.WORKSPACE_CLEANUP_INTERVAL,
+      DEFAULT_WORKSPACE_CLEANUP_INTERVAL,
+    );
+    if (intervalSeconds <= 0) {
+      return;
+    }
+    const now = Date.now();
+    const intervalMs = intervalSeconds * 1000;
+    if (
+      this.lastWorkspaceCleanupAt !== 0 &&
+      now - this.lastWorkspaceCleanupAt < intervalMs
+    ) {
+      return;
+    }
+    // Set before awaiting so a concurrent sweep is throttled too.
+    this.lastWorkspaceCleanupAt = now;
+    const activeDirs = new Set(this.activeWorkDirs);
+    let oldestActiveRunStartedAt: number | null = null;
+    for (const [taskId, runningTask] of this.processingTasks) {
+      activeDirs.add(path.resolve(this.getTaskDir(taskId)));
+      if (
+        oldestActiveRunStartedAt === null ||
+        runningTask.startedAt < oldestActiveRunStartedAt
+      ) {
+        oldestActiveRunStartedAt = runningTask.startedAt;
+      }
+    }
+    try {
+      const processWorkingDirs = await listProcessWorkingDirs();
+      await pruneWorkspaces({
+        tmpDir: this.config.TMP_DIR,
+        dataDir: this.config.DATA_DIR,
+        commentTaskIds,
+        activeWorkDirs: [...activeDirs],
+        isTaskActive: (taskId) =>
+          this.processingTasks.has(taskId) ||
+          this.finalizationStore.has(taskId),
+        processWorkingDirs,
+        oldestActiveRunStartedAt,
+        tmpDirMaxAgeMs:
+          resolveHours(
+            this.config.TMP_DIR_MAX_AGE_HOURS,
+            DEFAULT_TMP_DIR_MAX_AGE_HOURS,
+          ) * 3_600_000,
+        workDirMaxAgeMs:
+          resolveHours(
+            this.config.TASK_WORK_DIR_MAX_AGE_HOURS,
+            DEFAULT_TASK_WORK_DIR_MAX_AGE_HOURS,
+          ) * 3_600_000,
+        workDirMaxBytes: resolveBytes(
+          this.config.TASK_WORK_DIR_MAX_BYTES,
+          DEFAULT_TASK_WORK_DIR_MAX_BYTES,
+        ),
+        now,
+      });
+    } catch (error) {
+      logger.error(`Workspace cleanup failed: ${(error as Error).message}`);
+    }
   }
 
   // The doneSince filter cuts the finished tasks out of the poll payload:
@@ -1233,6 +1337,9 @@ export class Agent {
     // next poll retries them automatically. Declared here so the failure
     // comment below can carry it.
     let processedCommentId = newestCommentOf(task.comments)?.id ?? null;
+    // Set once the task directory exists: the workspace cleanup protects it
+    // until the finally below (every exit path of the run).
+    let activeWorkDir: string | null = null;
     try {
       // The model resolves to the action model, then the actions default
       // model; the task description still overrides both (see
@@ -1280,6 +1387,8 @@ export class Agent {
       // share one and cannot collide on the filesystem (the directory is
       // also stated in the task prompt; see BaseCliAgent.buildTaskPrompt).
       const taskDir = this.getTaskDir(task.id);
+      activeWorkDir = path.resolve(taskDir);
+      this.activeWorkDirs.add(activeWorkDir);
       await fse.ensureDir(taskDir);
       // The timeout resolves to the action timeout, then the actions
       // default timeout, then the global TASK_TIMEOUT (which defaults to
@@ -1554,6 +1663,9 @@ export class Agent {
         await this.clearTaskRunningLabel(task, runningLabel);
       }
       this.abortControllers.delete(task.id);
+      if (activeWorkDir !== null) {
+        this.activeWorkDirs.delete(activeWorkDir);
+      }
       this.processingTasks.delete(task.id);
     }
   }

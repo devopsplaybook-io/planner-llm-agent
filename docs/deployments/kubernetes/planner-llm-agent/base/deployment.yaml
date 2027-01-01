@@ -91,6 +91,18 @@ spec:
             # when comments arrive while a step runs. 0 disables the re-runs.
             # - name: TASK_ADJUSTMENT_MAX_ROUNDS
             #   value: "2"
+            # Workspace hygiene (see the "Workspace hygiene" section of the
+            # README): stale temporary clones and comment-mode work
+            # directories are pruned. The defaults below are the built-in
+            # ones (0 disables each limit or the sweep).
+            # - name: TMP_DIR_MAX_AGE_HOURS
+            #   value: "24"
+            # - name: TASK_WORK_DIR_MAX_AGE_HOURS
+            #   value: "24"
+            # - name: TASK_WORK_DIR_MAX_BYTES
+            #   value: "536870912"
+            # - name: WORKSPACE_CLEANUP_INTERVAL
+            #   value: "3600"
             - name: PLANNER_API_KEY
               valueFrom:
                 secretKeyRef:

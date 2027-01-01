@@ -60,6 +60,19 @@ jest.mock("./clients/CliAgentRegistry", () => ({
   createCliAgent: jest.fn(),
 }));
 
+// The workspace cleanup runs for real in the integration tests below; the
+// module mock only makes the sweep controllable (failure injection and
+// default pass-through).
+jest.mock("./WorkspaceCleanup", () => {
+  const actual = jest.requireActual("./WorkspaceCleanup");
+  return {
+    ...actual,
+    pruneWorkspaces: jest.fn((options: unknown) =>
+      actual.pruneWorkspaces(options),
+    ),
+  };
+});
+
 // The agent never initializes OpenTelemetry itself, so the observable gauge
 // callbacks are captured by name and can be invoked like an export cycle.
 jest.mock("./OTelContext", () => {
@@ -81,6 +94,12 @@ jest.mock("./OTelContext", () => {
 
 const MockedPlannerClient = PlannerClient as unknown as jest.Mock;
 const MockedCreateCliAgent = createCliAgent as unknown as jest.Mock;
+const mockedWorkspaceCleanup = jest.requireMock("./WorkspaceCleanup") as {
+  pruneWorkspaces: jest.Mock;
+};
+const actualWorkspaceCleanup = jest.requireActual("./WorkspaceCleanup") as {
+  pruneWorkspaces: (options: unknown) => Promise<unknown>;
+};
 const observableGauges = (
   jest.requireMock("./OTelContext") as {
     __observableGauges: Record<
@@ -228,6 +247,7 @@ describe("Agent", () => {
   const originalEnv = process.env;
   let config: Config;
   let dataDir: string;
+  let tmpDir: string;
   let logSpy: jest.SpyInstance;
   let warnSpy: jest.SpyInstance;
   let errorSpy: jest.SpyInstance;
@@ -344,6 +364,16 @@ describe("Agent", () => {
     config.TASK_POLLING_MAX_INTERVAL = 5;
     dataDir = path.join(os.tmpdir(), `agent-spec-${Date.now()}`);
     config.DATA_DIR = dataDir;
+    // Workspace hygiene isolation: the sweep must never scan the real /tmp
+    // during the tests. It is disabled by default and enabled per test in
+    // the workspace hygiene suite below.
+    tmpDir = path.join(os.tmpdir(), `agent-spec-tmp-${Date.now()}`);
+    config.TMP_DIR = tmpDir;
+    config.WORKSPACE_CLEANUP_INTERVAL = 0;
+    mockedWorkspaceCleanup.pruneWorkspaces.mockReset();
+    mockedWorkspaceCleanup.pruneWorkspaces.mockImplementation(
+      (options: unknown) => actualWorkspaceCleanup.pruneWorkspaces(options),
+    );
 
     MockedPlannerClient.mockImplementation(() => mockPlanner);
     MockedCreateCliAgent.mockImplementation(
@@ -412,6 +442,7 @@ describe("Agent", () => {
     jest.useRealTimers();
     jest.restoreAllMocks();
     fse.removeSync(dataDir);
+    fse.removeSync(tmpDir);
     process.env = originalEnv;
   });
 
@@ -8694,6 +8725,254 @@ describe("Agent", () => {
       expect(failureComments).toHaveLength(1);
       expect(failureComments[0].length).toBeLessThanOrEqual(50_000);
       expect(failureComments[0]).toContain("progress line");
+      agent.stop();
+    });
+  });
+
+  describe("workspace hygiene", () => {
+    const COMMENT_TASK = TASK_2;
+    const commentActions = (): AgentActionsConfig => ({
+      defaultModel: "",
+      defaultTimeout: null,
+      actions: [
+        {
+          project: "",
+          statusStart: "Plan",
+          statusEnd: null,
+          trigger: "comments",
+          model: "",
+          instruction: "",
+          timeout: null,
+          weight: null,
+          sessionContinuity: false,
+        },
+      ],
+    });
+    type Poller = { pollOnce(): Promise<string> };
+    const pollOnce = (agent: Agent): Promise<string> =>
+      (agent as unknown as Poller).pollOnce();
+    const oldMtime = (): Date => new Date(Date.now() - 48 * 3_600_000);
+
+    const makeOldClone = async (name: string): Promise<string> => {
+      const cloneDir = path.join(tmpDir, name);
+      await fse.ensureDir(path.join(cloneDir, ".git"));
+      await fse.writeFile(path.join(cloneDir, "file.txt"), "old clone");
+      const old = oldMtime();
+      await fse.utimes(path.join(cloneDir, "file.txt"), old, old);
+      await fse.utimes(path.join(cloneDir, ".git"), old, old);
+      await fse.utimes(cloneDir, old, old);
+      return cloneDir;
+    };
+
+    const makeOldWorkDir = async (
+      taskId: string,
+    ): Promise<{ taskDir: string; workDir: string }> => {
+      const taskDir = path.join(dataDir, "tasks", taskId);
+      const workDir = path.join(taskDir, "work", "project");
+      await fse.ensureDir(workDir);
+      await fse.writeFile(path.join(workDir, "output.txt"), "work output");
+      await fse.writeFile(
+        path.join(taskDir, `${taskId}-Agent.md`),
+        "# Task\n",
+      );
+      await fse.writeFile(
+        path.join(taskDir, `${taskId}-Agent-Summary.md`),
+        "Summary\n",
+      );
+      await fse.ensureDir(path.join(taskDir, "attachments"));
+      await fse.writeFile(
+        path.join(taskDir, "attachments", "file.txt"),
+        "attachment\n",
+      );
+      const old = oldMtime();
+      await fse.utimes(path.join(workDir, "output.txt"), old, old);
+      await fse.utimes(workDir, old, old);
+      await fse.utimes(path.join(taskDir, "work"), old, old);
+      return { taskDir, workDir };
+    };
+
+    // A comment-mode task whose last comment was authored by the agent: it
+    // is owned by the comments action (its work/ is bounded) but waits for
+    // the user, so the poll does not pick it up.
+    const waitingCommentsTask = (id: string) => ({
+      id,
+      title: "Conversation",
+      status: "Plan",
+      description: "Discuss the plan",
+      comments: [
+        {
+          id: `comment-${id}`,
+          userId: "user-1",
+          userName: "Agent",
+          text: "Agent reply waiting for the user",
+          dateCreated: "2026-09-02T00:00:00.000Z",
+        },
+      ],
+      attachments: [] as unknown[],
+    });
+
+    it("prunes stale temporary clones on poll and keeps fresh ones", async () => {
+      config.WORKSPACE_CLEANUP_INTERVAL = 3600;
+      const stale = await makeOldClone("stale-clone");
+      const fresh = path.join(tmpDir, "fresh-clone");
+      await fse.ensureDir(path.join(fresh, ".git"));
+      await fse.writeFile(path.join(fresh, "file.txt"), "fresh clone");
+      mockPlannerTasks([]);
+
+      const agent = createAgent();
+      await pollOnce(agent);
+
+      expect(await fse.pathExists(stale)).toBe(false);
+      expect(await fse.pathExists(fresh)).toBe(true);
+    });
+
+    it("prunes a stale comment-mode work directory while keeping the task files", async () => {
+      config.WORKSPACE_CLEANUP_INTERVAL = 3600;
+      mockPlannerTasks([waitingCommentsTask(COMMENT_TASK)]);
+      const { taskDir, workDir } = await makeOldWorkDir(COMMENT_TASK);
+
+      const agent = createAgent(commentActions());
+      await pollOnce(agent);
+
+      expect(await fse.pathExists(workDir)).toBe(false);
+      expect(
+        await fse.pathExists(path.join(taskDir, `${COMMENT_TASK}-Agent.md`)),
+      ).toBe(true);
+      expect(
+        await fse.pathExists(
+          path.join(taskDir, `${COMMENT_TASK}-Agent-Summary.md`),
+        ),
+      ).toBe(true);
+      expect(
+        await fse.pathExists(path.join(taskDir, "attachments", "file.txt")),
+      ).toBe(true);
+    });
+
+    it("leaves the work directory of a pipeline task untouched", async () => {
+      config.WORKSPACE_CLEANUP_INTERVAL = 3600;
+      mockPlannerTasks([
+        {
+          id: TASK_1,
+          title: "Pipeline task",
+          status: "Doing",
+          description: "Work in progress",
+          comments: [],
+          attachments: [],
+        },
+      ]);
+      const { workDir } = await makeOldWorkDir(TASK_1);
+
+      const agent = createAgent(WILDCARD_ACTIONS);
+      await pollOnce(agent);
+
+      expect(await fse.pathExists(workDir)).toBe(true);
+    });
+
+    it("does not prune the work directory of an in-flight task", async () => {
+      config.WORKSPACE_CLEANUP_INTERVAL = 0;
+      config.TASK_WORK_DIR_MAX_BYTES = 1;
+      mockPlannerTasks([
+        {
+          id: COMMENT_TASK,
+          title: "Chat",
+          status: "Plan",
+          description: "Discuss the plan",
+          comments: [] as unknown[],
+          attachments: [] as unknown[],
+        },
+      ]);
+      let releaseTask!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseTask = resolve;
+      });
+      const workDir = path.join(dataDir, "tasks", COMMENT_TASK, "work");
+      mockQoder.performTask.mockImplementation(async () => {
+        await fse.ensureDir(path.join(workDir, "project"));
+        await fse.writeFile(
+          path.join(workDir, "project", "big.txt"),
+          "x".repeat(100),
+        );
+        await gate;
+        return "Agent reply";
+      });
+
+      const agent = createAgent(commentActions());
+      await pollOnce(agent);
+      await waitFor(() => mockQoder.performTask.mock.calls.length === 1);
+      await waitFor(() =>
+        fse.pathExistsSync(path.join(workDir, "project", "big.txt")),
+      );
+
+      // A second poll runs the sweep while the task is still in flight.
+      config.WORKSPACE_CLEANUP_INTERVAL = 3600;
+      await pollOnce(agent);
+      expect(await fse.pathExists(workDir)).toBe(true);
+
+      releaseTask();
+      await waitFor(() => mockPlanner.addTaskComment.mock.calls.length > 0);
+      await waitFor(
+        () =>
+          !(
+            agent as unknown as {
+              processingTasks: Map<string, unknown>;
+            }
+          ).processingTasks.has(COMMENT_TASK),
+      );
+      agent.stop();
+    });
+
+    it("disables the sweep when the interval is 0", async () => {
+      const staleClone = await makeOldClone("stale-clone");
+      mockPlannerTasks([waitingCommentsTask(COMMENT_TASK)]);
+      const { workDir } = await makeOldWorkDir(COMMENT_TASK);
+
+      const agent = createAgent(commentActions());
+      await pollOnce(agent);
+
+      expect(await fse.pathExists(staleClone)).toBe(true);
+      expect(await fse.pathExists(workDir)).toBe(true);
+    });
+
+    it("throttles the sweep across consecutive polls", async () => {
+      config.WORKSPACE_CLEANUP_INTERVAL = 3600;
+      mockPlannerTasks([]);
+      const first = await makeOldClone("first-clone");
+      const agent = createAgent();
+
+      await pollOnce(agent);
+      expect(await fse.pathExists(first)).toBe(false);
+
+      const second = await makeOldClone("second-clone");
+      await pollOnce(agent);
+      expect(await fse.pathExists(second)).toBe(true);
+    });
+
+    it("logs a cleanup failure and keeps processing the poll", async () => {
+      config.WORKSPACE_CLEANUP_INTERVAL = 3600;
+      const staleClone = await makeOldClone("stale-clone");
+      mockPlannerTasks([
+        {
+          id: TASK_1,
+          title: "Implement feature",
+          status: "To Do",
+          description: "Add a feature",
+          comments: [],
+          attachments: [],
+        },
+      ]);
+      mockQoder.performTask.mockResolvedValue("Feature implemented");
+      mockedWorkspaceCleanup.pruneWorkspaces.mockRejectedValueOnce(
+        new Error("boom"),
+      );
+
+      const agent = createAgent();
+      agent.start();
+      await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
+
+      expect(consoleLines().join("\n")).toContain(
+        "Workspace cleanup failed: boom",
+      );
+      expect(await fse.pathExists(staleClone)).toBe(true);
       agent.stop();
     });
   });
