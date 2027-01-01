@@ -816,7 +816,10 @@ export class Agent {
       })),
       // The evaluations are CLI processes too: they share the process cap
       // of the scheduler instead of stacking on top of the running tasks.
-      { maxConcurrent: maxConcurrentTasks(maxParallel) },
+      {
+        maxConcurrent: maxConcurrentTasks(maxParallel),
+        agentUserId: this.agentUserId,
+      },
     );
     const selection = selectTasks(schedulerCandidates, this.processingTasks, {
       ...options,
@@ -1290,6 +1293,12 @@ export class Agent {
       );
       const deadlineMs = startedAt + timeoutSeconds * 1000;
       const cliAgent = await this.getCliAgent(selectedAgent);
+      const sessionContinuity = action.sessionContinuity === true;
+      const sessionStateFile = this.getTaskSessionFile(task.id);
+      const commentsFollowUp =
+        sessionContinuity &&
+        action.trigger === "comments" &&
+        hasAgentComment(task, this.agentUserId);
       const taskOptions: TaskOptions = {
         model: defaultModel,
         instruction: action.instruction,
@@ -1297,6 +1306,10 @@ export class Agent {
         deadlineMs,
         cwd: taskDir,
         abortSignal: abortController.signal,
+        sessionContinuity,
+        sessionStateFile,
+        resumeSession: commentsFollowUp,
+        forkSession: commentsFollowUp,
       };
       const stopProgressHeartbeat = this.startProgressHeartbeat(
         task,
@@ -1347,6 +1360,8 @@ export class Agent {
           const fallbackOptions: TaskOptions = {
             ...taskOptions,
             model: fallback.model,
+            resumeSession: false,
+            forkSession: false,
           };
           // The fallback run records its own provenance: the model/CLI
           // labels accumulate across runs, like the primary ones. The
@@ -1641,6 +1656,8 @@ export class Agent {
             taskOptions.instruction,
             newComments,
           ),
+          resumeSession: taskOptions.sessionContinuity === true,
+          forkSession: false,
         });
       } catch (error) {
         if (isCliAbortError(error)) {
@@ -2275,6 +2292,14 @@ export class Agent {
     return path.join(this.config.DATA_DIR, "tasks", taskIdForPath(taskId));
   }
 
+  private getTaskSessionFile(taskId: string): string {
+    return path.join(
+      this.config.DATA_DIR,
+      "sessions",
+      `${taskIdForPath(taskId)}.json`,
+    );
+  }
+
   private async writeTaskNotes(
     task: PlannerTask,
     notesFile: string,
@@ -2586,10 +2611,12 @@ export class Agent {
     const taskDir = this.getTaskDir(taskId);
     const notesFile = this.getTaskNotesFile(taskId);
     const summaryFile = this.getTaskSummaryFile(taskId);
+    const sessionFile = this.getTaskSessionFile(taskId);
     try {
       await fse.remove(taskDir);
       await fse.remove(notesFile);
       await fse.remove(summaryFile);
+      await fse.remove(sessionFile);
       const reason = missingFromPlanner
         ? "no longer assigned on Planner"
         : `reached status '${this.config.TASK_STATUS_CLEANUP}'`;

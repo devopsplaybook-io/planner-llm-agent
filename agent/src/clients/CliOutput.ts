@@ -93,3 +93,89 @@ function jsonEnvelopeCandidates(stdout: string): Record<string, unknown>[] {
   }
   return envelopes;
 }
+
+// Usage and context metrics reported by the CLI envelope (all optional:
+// missing fields are ignored).
+export interface CliUsageMetrics {
+  credits?: number;
+  costUsd?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  contextTokens?: number;
+  turns?: number;
+}
+
+// Parses every JSON object of the output: the single envelope, or every
+// JSONL line of a stream, in order.
+export function jsonlEnvelopes(stdout: string): Record<string, unknown>[] {
+  return jsonEnvelopeCandidates(stdout);
+}
+
+// Numeric field of a record among the given names (snake/camel aliases).
+export function extractNumberField(
+  record: Record<string, unknown>,
+  fields: string[],
+): number | undefined {
+  for (const field of fields) {
+    const value = record[field];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+// Nested object field of a record.
+export function extractObjectField(
+  record: Record<string, unknown>,
+  fields: string[],
+): Record<string, unknown> | undefined {
+  for (const field of fields) {
+    const value = record[field];
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
+// Extracts the token usage of a CLI envelope's usage object, deriving the
+// context size from the input and cache token fields when any is present.
+export function extractUsageFromObject(
+  usage: Record<string, unknown> | undefined,
+): CliUsageMetrics {
+  if (usage === undefined) {
+    return {};
+  }
+  const inputTokens = extractNumberField(usage, ["input_tokens", "inputTokens"]);
+  const outputTokens = extractNumberField(usage, [
+    "output_tokens",
+    "outputTokens",
+  ]);
+  const cacheReadTokens = extractNumberField(usage, [
+    "cache_read_input_tokens",
+    "cacheReadInputTokens",
+    "cache_read_tokens",
+    "cacheReadTokens",
+  ]);
+  const cacheWriteTokens = extractNumberField(usage, [
+    "cache_creation_input_tokens",
+    "cacheCreationInputTokens",
+    "cache_write_tokens",
+    "cacheWriteTokens",
+  ]);
+  const metrics: CliUsageMetrics = {};
+  if (inputTokens !== undefined) metrics.inputTokens = inputTokens;
+  if (outputTokens !== undefined) metrics.outputTokens = outputTokens;
+  if (cacheReadTokens !== undefined) metrics.cacheReadTokens = cacheReadTokens;
+  if (cacheWriteTokens !== undefined) metrics.cacheWriteTokens = cacheWriteTokens;
+  const contextParts = [inputTokens, cacheReadTokens, cacheWriteTokens].filter(
+    (value): value is number => value !== undefined,
+  );
+  if (contextParts.length > 0) {
+    metrics.contextTokens = contextParts.reduce((sum, value) => sum + value, 0);
+  }
+  return metrics;
+}

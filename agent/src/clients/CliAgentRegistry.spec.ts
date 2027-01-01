@@ -101,6 +101,12 @@ describe("CliAgentRegistry", () => {
       "claude-sonnet-4-5",
       "--output-format",
       "json",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
     ]);
   });
 

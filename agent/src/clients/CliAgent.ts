@@ -22,13 +22,33 @@ export interface TaskOptions {
   deadlineMs?: number;
   cwd?: string;
   abortSignal?: AbortSignal;
+  // Opt-in session continuity (action level, default false): the first run
+  // starts a CLI session whose id is persisted per task, adjustment rounds
+  // resume it, and a comments-mode follow-up resumes or forks it.
+  sessionContinuity?: boolean;
+  // Per-task state file persisting the CLI session id per agent.
+  sessionStateFile?: string;
+  // Continue the persisted session instead of starting a new one.
+  resumeSession?: boolean;
+  // Fork the persisted session on resume (adapters without fork ignore it).
+  forkSession?: boolean;
 }
+
+// Kind of a CLI invocation, carried in the session metrics so helper calls
+// and task runs are separable.
+export type PromptKind =
+  | "task"
+  | "utility-eval"
+  | "agent-note"
+  | "auth-probe"
+  | "prompt";
 
 // Options of a standalone prompt: the model overrides the actions default
 // model and the timeout bounds the CLI call.
 export interface PromptOptions {
   model?: string;
   timeoutMs?: number;
+  kind?: PromptKind;
   // Context logged with the usage lines so concurrent prompts (agent note,
   // utility-model evaluations) stay distinguishable in the logs.
   purpose?: string;

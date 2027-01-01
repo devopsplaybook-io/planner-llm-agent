@@ -138,6 +138,7 @@ describe("AgentNote", () => {
 
       expect(qoder.runPrompt).toHaveBeenCalledWith(expect.any(String), {
         purpose: "agent note",
+        kind: "agent-note",
       });
     });
 
@@ -424,6 +425,7 @@ describe("AgentNote", () => {
             instruction: "Do not modify any code. Post an implementation plan.",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
           {
             project: "Projects",
@@ -434,6 +436,7 @@ describe("AgentNote", () => {
             instruction: "",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       };
@@ -477,6 +480,7 @@ describe("AgentNote", () => {
             instruction: longInstruction,
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       };
@@ -514,6 +518,7 @@ describe("AgentNote", () => {
             instruction: "",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       };

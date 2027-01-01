@@ -106,6 +106,9 @@ describe("CopilotCliClient", () => {
       "--output-format",
       "text",
       "--silent",
+      "--disable-builtin-mcps",
+      "--no-custom-instructions",
+      "--no-ask-user",
     ]);
   });
 
@@ -128,7 +131,11 @@ describe("CopilotCliClient", () => {
       "Done\n\n---\nModel: claude-sonnet-4.5 · Duration: 0s",
     );
     const args = promptArgs();
-    expect(args.slice(-6)).toEqual([
+    const usageIndex = args.indexOf("--usage-output-file");
+    expect(usageIndex).toBeGreaterThan(0);
+    expect(args.slice(0, usageIndex)).toEqual([
+      "-p",
+      expect.any(String),
       "--model",
       "claude-sonnet-4.5",
       "--output-format",
@@ -298,4 +305,98 @@ describe("CopilotCliClient", () => {
       );
     });
   });
+  it("should read the usage output file, expose session args and clean the file up", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    let usageFile = "";
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) => {
+        const usageIndex = args.indexOf("--usage-output-file");
+        usageFile = args[usageIndex + 1] as string;
+        fse.outputJsonSync(usageFile, {
+          credits: 3.5,
+          input_tokens: 100,
+          output_tokens: 40,
+          cache_read_tokens: 20,
+          turns: 2,
+        });
+        callback(null, "Done", "");
+      },
+    );
+
+    const summary = await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "copilot-cli-spec", "task-1-Agent.md"),
+      { sessionContinuity: true, sessionStateFile: stateFile },
+    );
+
+    // Telemetry only: the footer stays unchanged.
+    expect(summary).toBe("Done\n\n---\nModel: auto · Duration: 0s");
+    const args = promptArgs();
+    const idIndex = args.indexOf("--session-id");
+    expect(idIndex).toBeGreaterThan(0);
+    const sessionId = args[idIndex + 1]!;
+    expect(sessionId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(await fse.readJson(stateFile)).toEqual({
+      "copilot-cli": sessionId,
+    });
+    expect(
+      mockLogger.info.mock.calls.some(
+        (call) =>
+          String(call[0]).includes("Copilot session metrics (task)") &&
+          String(call[0]).includes("credits=3.50") &&
+          String(call[0]).includes("context_tokens=120") &&
+          String(call[0]).includes("turns=2") &&
+          String(call[0]).includes(`session_id=${sessionId}`),
+      ),
+    ).toBe(true);
+    // The unique usage file is removed once the invocation settles.
+    const deadline = Date.now() + 2000;
+    while (fse.pathExistsSync(usageFile) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(usageFile).not.toBe("");
+    expect(fse.pathExistsSync(usageFile)).toBe(false);
+  });
+
+  it("should resume the persisted session (fork is unsupported) and tolerate a missing usage file", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    await fse.outputJson(stateFile, { "copilot-cli": "persisted-id" });
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) => callback(null, "Done", ""),
+    );
+
+    const summary = await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "copilot-cli-spec", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      },
+    );
+
+    expect(summary).toBe("Done\n\n---\nModel: auto · Duration: 0s");
+    const args = promptArgs();
+    expect(args).toContain("--resume");
+    expect(args[args.indexOf("--resume") + 1]).toBe("persisted-id");
+    expect(args).not.toContain("--session-id");
+    expect(args).not.toContain("--fork-session");
+    expect(await fse.readJson(stateFile)).toEqual({
+      "copilot-cli": "persisted-id",
+    });
+  });
+
 });

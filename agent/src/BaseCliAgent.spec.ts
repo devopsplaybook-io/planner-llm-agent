@@ -9,6 +9,7 @@ import type { RunCliOptions } from "./CliUtils";
 import { invalidateSkillsCache } from "./CoreSkills";
 import type { PlannerTask } from "./PlannerClient";
 import type { PromptOptions, TaskOptions } from "./clients/CliAgent";
+import type { CliUsageMetrics } from "./clients/CliOutput";
 
 // Real fs-extra with counted directory/file reads: the skills-listing cache
 // tests assert that a second task prompt performs no disk scan.
@@ -163,6 +164,61 @@ class TestCliAgent extends BaseCliAgent {
 
   protected onInvocationSettled(args: string[]): void {
     this.settledCalls.push(args);
+  }
+}
+
+// Adapter overriding the standalone helper invocation, for the lean-helper
+// hook tests.
+class LeanTestCliAgent extends TestCliAgent {
+  protected buildStandalonePromptArgs(
+    prompt: string,
+    model: string | null,
+  ): string[] {
+    return ["--standalone", prompt, "--lean-model", model ?? "auto"];
+  }
+}
+
+// Adapter exposing the session hooks and structured usage extraction.
+class SessionTestCliAgent extends TestCliAgent {
+  protected buildSessionArgs(
+    mode: "new" | "resume" | "fork",
+    id: string,
+  ): string[] | null {
+    if (mode === "new") return ["--session-id", id];
+    if (mode === "resume") return ["--resume", id];
+    return ["--resume", id, "--fork-session"];
+  }
+
+  protected extractSessionId(stdout: string): string | null {
+    try {
+      const body = JSON.parse(stdout) as { session_id?: unknown };
+      return typeof body.session_id === "string" ? body.session_id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  protected async extractSessionUsage(
+    result: { stdout: string; stderr: string },
+  ): Promise<CliUsageMetrics> {
+    try {
+      const body = JSON.parse(result.stdout) as { usage?: CliUsageMetrics };
+      return body.usage ?? {};
+    } catch {
+      return {};
+    }
+  }
+
+  protected async parseReply(
+    result: { stdout: string; stderr: string },
+  ): Promise<string | null> {
+    try {
+      const body = JSON.parse(result.stdout) as { result?: unknown };
+      if (typeof body.result === "string") return body.result;
+    } catch {
+      // fall back to the raw output
+    }
+    return result.stdout.trim() || null;
   }
 }
 
@@ -541,6 +597,7 @@ describe("BaseCliAgent", () => {
         agent: "test",
         model: "auto",
         status: "timeout",
+        kind: "task",
       });
       const cliRun = otelMock.__spans.find((span) =>
         span.name.endsWith(".cli-run"),
@@ -570,6 +627,7 @@ describe("BaseCliAgent", () => {
         agent: "test",
         model: "auto",
         status: "timeout",
+        kind: "task",
       });
     });
 
@@ -786,6 +844,7 @@ describe("BaseCliAgent", () => {
         agent: "test",
         model: "task-model",
         status: "success",
+        kind: "task",
       });
     });
 
@@ -798,6 +857,7 @@ describe("BaseCliAgent", () => {
         agent: "test",
         model: "auto",
         status: "success",
+        kind: "task",
       });
     });
 
@@ -816,11 +876,546 @@ describe("BaseCliAgent", () => {
         agent: "test",
         model: "auto",
         status: "error",
+        kind: "task",
       });
       const root = otelMock.__spans.find(
         (span) => span.name === "test-client.perform-task",
       );
       expect(root?.attributes.outcome).toBe("error");
+    });
+  });
+
+  describe("standalone helper invocation", () => {
+    it("uses the buildStandalonePromptArgs hook for runPrompt and keeps task args for performTask", async () => {
+      const config = new Config();
+      config.DATA_DIR = dataDir;
+      const leanAgent = new LeanTestCliAgent(config, agentActions);
+
+      await leanAgent.runPrompt("Helper prompt", { model: "helper-model" });
+      expect(lastCall().args).toEqual([
+        "--standalone",
+        "Helper prompt",
+        "--lean-model",
+        "helper-model",
+      ]);
+
+      await leanAgent.performTask(
+        buildTask(),
+        path.join(dataDir, "tasks", "task-1-Agent.md"),
+      );
+      const taskArgs = lastCall().args;
+      expect(taskArgs.slice(0, 2)).toEqual(["--model", "auto"]);
+      expect(taskArgs).not.toContain("--standalone");
+    });
+  });
+
+  describe("session metrics telemetry", () => {
+    const buildAgent = (): SessionTestCliAgent => {
+      const config = new Config();
+      config.DATA_DIR = dataDir;
+      return new SessionTestCliAgent(config, agentActions);
+    };
+    const usageOutput = (overrides: Record<string, unknown> = {}): string =>
+      JSON.stringify({
+        result: "OK",
+        usage: {
+          credits: 2.5,
+          costUsd: 0.12,
+          inputTokens: 1000,
+          outputTokens: 200,
+          cacheReadTokens: 100,
+          cacheWriteTokens: 50,
+          contextTokens: 1150,
+          turns: 4,
+        },
+        ...overrides,
+      });
+
+    it("records runPrompt metrics with kind, usage and span attributes", async () => {
+      const sessionAgent = buildAgent();
+      MockedRunCli.mockResolvedValue({ stdout: usageOutput(), stderr: "" });
+
+      await expect(
+        sessionAgent.runPrompt("Utility prompt", {
+          model: "utility-model",
+          kind: "utility-eval",
+          purpose: "utility-model evaluation 'Task 1'",
+        }),
+      ).resolves.toBe("OK");
+
+      const labels = {
+        agent: "test",
+        model: "utility-model",
+        status: "success",
+        kind: "utility-eval",
+      };
+      expect(
+        otelMock.__histograms["session.duration"].record,
+      ).toHaveBeenCalledWith(expect.any(Number), labels);
+      expect(otelMock.__histograms["session.credits"].record).toHaveBeenCalledWith(
+        2.5,
+        labels,
+      );
+      expect(otelMock.__histograms["session.cost_usd"].record).toHaveBeenCalledWith(
+        0.12,
+        labels,
+      );
+      expect(
+        otelMock.__histograms["session.context_tokens"].record,
+      ).toHaveBeenCalledWith(1150, labels);
+      expect(otelMock.__histograms["session.turns"].record).toHaveBeenCalledWith(
+        4,
+        labels,
+      );
+      const messages = baseCliAgentLogInfo.mock.calls.map(
+        (call) => call[0] as string,
+      );
+      expect(messages).toContain(
+        "Test CLI session metrics (utility-eval): status=success credits=2.50 cost_usd=0.12 context_tokens=1150 turns=4",
+      );
+      const promptSpan = otelMock.__spans.find(
+        (span) => span.name === "test-client.run-prompt",
+      );
+      expect(promptSpan?.attributes).toMatchObject({
+        credits: 2.5,
+        cost_usd: 0.12,
+        context_tokens: 1150,
+        turns: 4,
+      });
+    });
+
+    it("records checkAuthentication metrics as auth-probe with probe usage", async () => {
+      const sessionAgent = buildAgent();
+      MockedRunCli.mockResolvedValue({ stdout: usageOutput(), stderr: "" });
+
+      await expect(sessionAgent.checkAuthentication()).resolves.toBeUndefined();
+
+      const labels = {
+        agent: "test",
+        model: "actions-default-model",
+        status: "success",
+        kind: "auth-probe",
+      };
+      expect(
+        otelMock.__histograms["session.duration"].record,
+      ).toHaveBeenCalledWith(expect.any(Number), labels);
+      expect(otelMock.__histograms["session.credits"].record).toHaveBeenCalledWith(
+        2.5,
+        labels,
+      );
+      const messages = baseCliAgentLogInfo.mock.calls.map(
+        (call) => call[0] as string,
+      );
+      expect(
+        messages.some((message) =>
+          message.startsWith(
+            "Test CLI session metrics (auth-probe): status=success credits=2.50",
+          ),
+        ),
+      ).toBe(true);
+    });
+
+    it("records performTask usage, session id and span attributes", async () => {
+      const sessionAgent = buildAgent();
+      MockedRunCli.mockResolvedValue({
+        stdout: usageOutput({
+          result: "Done",
+          session_id: "sess-extracted",
+        }),
+        stderr: "",
+      });
+
+      const stateFile = path.join(dataDir, "sessions", "task-1.json");
+      const summary = await sessionAgent.performTask(
+        buildTask(),
+        path.join(dataDir, "tasks", "task-1-Agent.md"),
+        {
+          model: "task-model",
+          sessionContinuity: true,
+          sessionStateFile: stateFile,
+        },
+      );
+
+      expect(summary).toContain("Done");
+      expect(summary).not.toContain("credits");
+      expect(summary).not.toContain("context");
+      const labels = {
+        agent: "test",
+        model: "task-model",
+        status: "success",
+        kind: "task",
+      };
+      expect(
+        otelMock.__histograms["session.duration"].record,
+      ).toHaveBeenCalledWith(expect.any(Number), labels);
+      expect(otelMock.__histograms["session.credits"].record).toHaveBeenCalledWith(
+        2.5,
+        labels,
+      );
+      expect(otelMock.__histograms["session.cost_usd"].record).toHaveBeenCalledWith(
+        0.12,
+        labels,
+      );
+      expect(
+        otelMock.__histograms["session.context_tokens"].record,
+      ).toHaveBeenCalledWith(1150, labels);
+      expect(otelMock.__histograms["session.turns"].record).toHaveBeenCalledWith(
+        4,
+        labels,
+      );
+      const messages = baseCliAgentLogInfo.mock.calls.map(
+        (call) => call[0] as string,
+      );
+      expect(
+        messages.some((message) =>
+          message.startsWith(
+            "Test CLI session metrics (task): status=success credits=2.50 cost_usd=0.12 context_tokens=1150 turns=4 session_id=sess-extracted",
+          ),
+        ),
+      ).toBe(true);
+      for (const spanName of [
+        "test-client.perform-task",
+        "test-client.perform-task.cli-run",
+      ]) {
+        const span = otelMock.__spans.find((candidate) => candidate.name === spanName);
+        expect(span?.attributes).toMatchObject({
+          credits: 2.5,
+          cost_usd: 0.12,
+          context_tokens: 1150,
+          turns: 4,
+          session_id: "sess-extracted",
+        });
+      }
+      expect(await fse.readJson(stateFile)).toEqual({
+        test: "sess-extracted",
+      });
+    });
+
+    it("records failure sessions with no usage values", async () => {
+      const sessionAgent = buildAgent();
+      MockedRunCli.mockRejectedValueOnce(
+        Object.assign(new Error("boom"), { code: 1, killed: false }),
+      );
+
+      await expect(
+        sessionAgent.performTask(
+          buildTask(),
+          path.join(dataDir, "tasks", "task-1-Agent.md"),
+        ),
+      ).rejects.toThrow("Test CLI task execution failed");
+
+      expect(
+        otelMock.__histograms["session.duration"].record,
+      ).toHaveBeenCalledWith(expect.any(Number), {
+        agent: "test",
+        model: "auto",
+        status: "error",
+        kind: "task",
+      });
+      expect(otelMock.__histograms["session.credits"].record).not.toHaveBeenCalled();
+      expect(otelMock.__histograms["session.cost_usd"].record).not.toHaveBeenCalled();
+      expect(
+        otelMock.__histograms["session.context_tokens"].record,
+      ).not.toHaveBeenCalled();
+      expect(otelMock.__histograms["session.turns"].record).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("session continuity", () => {
+    const stateFileFor = (taskId: string): string =>
+      path.join(dataDir, "sessions", `${taskId}.json`);
+    const notesFileFor = (taskId: string): string =>
+      path.join(dataDir, "tasks", `${taskId}-Agent.md`);
+    const buildAgent = (): SessionTestCliAgent => {
+      const config = new Config();
+      config.DATA_DIR = dataDir;
+      return new SessionTestCliAgent(config, agentActions);
+    };
+    const sessionArgs = (args: string[]): string[] => {
+      const selected: string[] = [];
+      for (let index = 0; index < args.length; index++) {
+        const arg = args[index];
+        if (arg === "--session-id" || arg === "--resume") {
+          selected.push(arg, args[index + 1]!);
+          index++;
+        } else if (arg === "--fork-session") {
+          selected.push(arg);
+        }
+      }
+      return selected;
+    };
+
+    it("starts a new session with an explicit UUID and persists it per task", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile = stateFileFor("task-1");
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({ result: "Done" }),
+        stderr: "",
+      });
+
+      await sessionAgent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+      });
+
+      const { args } = lastCall();
+      const idIndex = args.indexOf("--session-id");
+      expect(idIndex).toBeGreaterThan(0);
+      const sessionId = args[idIndex + 1]!;
+      expect(sessionId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(args).not.toContain("--resume");
+      expect(await fse.readJson(stateFile)).toEqual({ test: sessionId });
+      const messages = baseCliAgentLogInfo.mock.calls.map(
+        (call) => call[0] as string,
+      );
+      expect(messages).toContain(
+        `Test CLI session continuity: new session '${sessionId}'`,
+      );
+      expect(messages).toContain(`Test CLI session new: ${sessionId}`);
+    });
+
+    it("resumes the persisted session id for the agent", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile = stateFileFor("task-1");
+      await fse.outputJson(stateFile, { test: "persisted-id", other: "other-id" });
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({ result: "Done" }),
+        stderr: "",
+      });
+
+      await sessionAgent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+      });
+
+      const { args } = lastCall();
+      expect(sessionArgs(args)).toEqual(["--resume", "persisted-id"]);
+      expect(args).not.toContain("--fork-session");
+      expect(args).not.toContain("--session-id");
+      // The other agent entry is preserved and the resumed id stays persisted.
+      expect(await fse.readJson(stateFile)).toEqual({
+        test: "persisted-id",
+        other: "other-id",
+      });
+    });
+
+    it("forks the persisted session and stores the extracted fork id", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile = stateFileFor("task-1");
+      await fse.outputJson(stateFile, { test: "persisted-id" });
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({
+          result: "Done",
+          session_id: "forked-id",
+        }),
+        stderr: "",
+      });
+
+      await sessionAgent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      });
+
+      const { args } = lastCall();
+      expect(sessionArgs(args)).toEqual([
+        "--resume",
+        "persisted-id",
+        "--fork-session",
+      ]);
+      expect(await fse.readJson(stateFile)).toEqual({ test: "forked-id" });
+    });
+
+    it("starts a fresh session when resume is requested without a persisted id", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile = stateFileFor("task-1");
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({ result: "Done" }),
+        stderr: "",
+      });
+
+      await sessionAgent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      });
+
+      const { args } = lastCall();
+      expect(args).toContain("--session-id");
+      expect(args).not.toContain("--resume");
+      expect(args).not.toContain("--fork-session");
+    });
+
+    it("treats a corrupt state file as empty and starts a fresh session", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile = stateFileFor("task-1");
+      await fse.outputFile(stateFile, "{not json");
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({ result: "Done" }),
+        stderr: "",
+      });
+
+      await sessionAgent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+      });
+
+      expect(lastCall().args).toContain("--session-id");
+      expect(await fse.readJson(stateFile)).toEqual({
+        test: expect.any(String),
+      });
+    });
+
+    it("is a no-op for an adapter without session support", async () => {
+      const stateFile = stateFileFor("task-1");
+      await fse.outputJson(stateFile, { test: "persisted-id" });
+      MockedRunCli.mockResolvedValue({ stdout: "CLI reply\n", stderr: "" });
+
+      baseCliAgentLogInfo.mockClear();
+      await agent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      });
+
+      const { args } = lastCall();
+      expect(sessionArgs(args)).toEqual([]);
+      expect(await fse.readJson(stateFile)).toEqual({ test: "persisted-id" });
+      const messages = baseCliAgentLogInfo.mock.calls.map(
+        (call) => call[0] as string,
+      );
+      expect(messages.some((message) => message.includes("session continuity"))).toBe(
+        false,
+      );
+    });
+
+    it("keeps separate session state files per task", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile1 = stateFileFor("task-1");
+      const stateFile2 = stateFileFor("task-2");
+      await fse.outputJson(stateFile1, { test: "session-1" });
+      await fse.outputJson(stateFile2, { test: "session-2" });
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({ result: "Done" }),
+        stderr: "",
+      });
+
+      await sessionAgent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile1,
+        resumeSession: true,
+      });
+      expect(sessionArgs(lastCall().args)).toEqual(["--resume", "session-1"]);
+
+      await sessionAgent.performTask(buildTask(), notesFileFor("task-2"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile2,
+        resumeSession: true,
+      });
+      expect(sessionArgs(lastCall().args)).toEqual(["--resume", "session-2"]);
+    });
+
+    it("retries once with a fresh session when resuming fails", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile = stateFileFor("task-1");
+      await fse.outputJson(stateFile, { test: "persisted-id" });
+      MockedRunCli.mockRejectedValueOnce(new Error("resume failed"))
+        .mockResolvedValueOnce({
+          stdout: JSON.stringify({ result: "Done" }),
+          stderr: "",
+        });
+
+      const summary = await sessionAgent.performTask(
+        buildTask(),
+        notesFileFor("task-1"),
+        {
+          sessionContinuity: true,
+          sessionStateFile: stateFile,
+          resumeSession: true,
+        },
+      );
+
+      expect(summary).toContain("Done");
+      expect(MockedRunCli).toHaveBeenCalledTimes(2);
+      const firstArgs = MockedRunCli.mock.calls[0]![1] as string[];
+      const secondArgs = MockedRunCli.mock.calls[1]![1] as string[];
+      expect(sessionArgs(firstArgs)).toEqual(["--resume", "persisted-id"]);
+      expect(secondArgs).toContain("--session-id");
+      expect(secondArgs).not.toContain("--resume");
+      const newId = secondArgs[secondArgs.indexOf("--session-id") + 1]!;
+      expect(await fse.readJson(stateFile)).toEqual({ test: newId });
+      const warnings = moduleLoggers["cli-agent"].warn.mock.calls.map(
+        (call) => call[0] as string,
+      );
+      expect(
+        warnings.some(
+          (message) =>
+            message.includes("session resume 'persisted-id' failed") &&
+            message.includes("retrying with a fresh session"),
+        ),
+      ).toBe(true);
+      // Both invocations settled (the failed resume and the fresh retry).
+      expect(sessionAgent.settledCalls).toHaveLength(2);
+    });
+
+    it("does not retry a fresh-session failure", async () => {
+      const sessionAgent = buildAgent();
+      const stateFile = stateFileFor("task-1");
+      MockedRunCli.mockRejectedValue(new Error("fresh failed"));
+
+      await expect(
+        sessionAgent.performTask(buildTask(), notesFileFor("task-1"), {
+          sessionContinuity: true,
+          sessionStateFile: stateFile,
+        }),
+      ).rejects.toThrow("Test CLI task execution failed");
+      expect(MockedRunCli).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not persist a fresh session id when the adapter cannot force one", async () => {
+      class ThreadIdTestCliAgent extends SessionTestCliAgent {
+        protected buildSessionArgs(
+          mode: "new" | "resume" | "fork",
+          id: string,
+        ): string[] | null {
+          if (mode === "new") return null;
+          return super.buildSessionArgs(mode, id);
+        }
+      }
+      const config = new Config();
+      config.DATA_DIR = dataDir;
+      const threadAgent = new ThreadIdTestCliAgent(config, agentActions);
+      const stateFile = stateFileFor("task-1");
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({ result: "Done" }),
+        stderr: "",
+      });
+
+      await threadAgent.performTask(buildTask(), notesFileFor("task-1"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+      });
+
+      expect(lastCall().args).not.toContain("--session-id");
+      await expect(fse.pathExists(stateFile)).resolves.toBe(false);
+
+      // When the CLI reports its own session id, it is persisted.
+      MockedRunCli.mockResolvedValue({
+        stdout: JSON.stringify({ result: "Done", session_id: "thread-1" }),
+        stderr: "",
+      });
+      await threadAgent.performTask(buildTask(), notesFileFor("task-2"), {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+      });
+      expect(await fse.readJson(stateFile)).toEqual({ test: "thread-1" });
     });
   });
 

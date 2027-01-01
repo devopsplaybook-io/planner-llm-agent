@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Config, MAX_DELAY_SECONDS } from "./Config";
 import { OTelLogger } from "./OTelContext";
 import type { PlannerTask } from "./PlannerClient";
@@ -54,6 +55,9 @@ export interface EvaluateAllOptions {
   // full CLI process, so the batch concurrency is lowered to it (never
   // raised above the configured concurrency).
   maxConcurrent?: number;
+  // Agent Planner user id: comments authored by the agent are excluded from
+  // the evaluation prompt (and therefore from the content cache key).
+  agentUserId?: string | null;
 }
 
 /**
@@ -69,11 +73,13 @@ export class TaskEvaluator {
   private cliAgent: CliAgentClient;
   private timeoutMs: number;
   private concurrency: number;
-  // Evaluations by task id, invalidated when the task content changes
-  // (dateUpdated): the steady-state cost of the utility model is zero.
-  // Bounded (TTL + LRU) so a long-lived process cannot grow it without
-  // limit.
-  private cache: BoundedCache<{ dateUpdated: string; evaluation: TaskEvaluation }>;
+  // Evaluations by task id, keyed on a SHA-256 hash of the exact evaluation
+  // prompt (title, project, description, latest human comments): label,
+  // status and agent-comment writes that bump dateUpdated do not invalidate
+  // it, while real content changes do. The steady-state cost of the utility
+  // model is zero. Bounded (TTL + LRU) so a long-lived process cannot grow
+  // it without limit.
+  private cache: BoundedCache<{ contentKey: string; evaluation: TaskEvaluation }>;
   // Content version whose evaluation failure was already logged (log once,
   // not per poll), bounded like the evaluation cache.
   private failureLogged: BoundedCache<string>;
@@ -144,13 +150,17 @@ export class TaskEvaluator {
       return evaluations;
     }
     const concurrencyLimit = this.evaluationLimit(options?.maxConcurrent);
+    const agentUserId = options?.agentUserId ?? null;
     // Circuit breaker: while it is open the utility model is not called at
     // all; the cached evaluations still apply.
     if (Date.now() < this.circuitOpenUntil) {
       for (const input of inputs) {
+        const contentKey = evaluationContentKey(
+          buildEvaluationPrompt(input.task, input.projectName, agentUserId),
+        );
         evaluations.set(
           input.task.id,
-          this.cachedEvaluation(input.task) ?? fallbackEvaluation(),
+          this.cachedEvaluation(input.task.id, contentKey) ?? fallbackEvaluation(),
         );
       }
       return evaluations;
@@ -166,6 +176,7 @@ export class TaskEvaluator {
                 input.task,
                 input.projectName,
                 concurrencyLimit,
+                agentUserId,
               ),
             );
           }),
@@ -196,34 +207,42 @@ export class TaskEvaluator {
     task: PlannerTask,
     projectName: string,
     concurrencyLimit?: number,
+    agentUserId?: string | null,
   ): Promise<TaskEvaluation> {
-    const cached = this.cachedEvaluation(task);
+    // The content key is the hash of the exact evaluation prompt: the same
+    // inputs the utility model sees, with agent-owned comments excluded.
+    const prompt = buildEvaluationPrompt(task, projectName, agentUserId ?? null);
+    const contentKey = evaluationContentKey(prompt);
+    const cached = this.cachedEvaluation(task.id, contentKey);
     if (cached !== null) {
       return cached;
     }
     await this.acquire(this.evaluationLimit(concurrencyLimit));
     try {
       // Re-check the cache once the slot is granted: another evaluation of
-      // the same content version may have completed in the meantime.
-      const cachedInSlot = this.cachedEvaluation(task);
+      // the same content may have completed in the meantime.
+      const cachedInSlot = this.cachedEvaluation(task.id, contentKey);
       if (cachedInSlot !== null) {
         return cachedInSlot;
       }
-      const evaluation = await this.callUtilityModel(task, projectName);
+      const evaluation = await this.callUtilityModel(task, prompt, contentKey);
       // The fallback is cached too: a failing or slow utility model is not
-      // retried for the same content version on every poll.
-      this.cache.set(task.id, { dateUpdated: task.dateUpdated, evaluation });
+      // retried for the same content on every poll.
+      this.cache.set(task.id, { contentKey, evaluation });
       return evaluation;
     } finally {
       this.release();
     }
   }
 
-  // The evaluation cached for the exact content version of the task, or
-  // null when none is (or the cache entry expired).
-  private cachedEvaluation(task: PlannerTask): TaskEvaluation | null {
-    const cached = this.cache.get(task.id);
-    if (cached && cached.dateUpdated === task.dateUpdated) {
+  // The evaluation cached for the exact content key of the task, or null
+  // when none is (or the cache entry expired).
+  private cachedEvaluation(
+    taskId: string,
+    contentKey: string,
+  ): TaskEvaluation | null {
+    const cached = this.cache.get(taskId);
+    if (cached && cached.contentKey === contentKey) {
       return cached.evaluation;
     }
     return null;
@@ -258,9 +277,9 @@ export class TaskEvaluator {
 
   private async callUtilityModel(
     task: PlannerTask,
-    projectName: string,
+    prompt: string,
+    contentKey: string,
   ): Promise<TaskEvaluation> {
-    const prompt = buildEvaluationPrompt(task, projectName);
     let timeout: NodeJS.Timeout | undefined;
     let timedOut = false;
     try {
@@ -268,6 +287,7 @@ export class TaskEvaluator {
         this.cliAgent.runPrompt(prompt, {
           model: this.config.AGENT_UTILITY_MODEL.trim(),
           timeoutMs: this.timeoutMs,
+          kind: "utility-eval",
           purpose: `utility-model evaluation '${task.title.trim()}'`,
         }),
         new Promise<never>((_, reject) => {
@@ -291,8 +311,8 @@ export class TaskEvaluator {
       return evaluation;
     } catch (error) {
       this.onEvaluationFailure(timedOut);
-      if (this.failureLogged.get(task.id) !== task.dateUpdated) {
-        this.failureLogged.set(task.id, task.dateUpdated);
+      if (this.failureLogged.get(task.id) !== contentKey) {
+        this.failureLogged.set(task.id, contentKey);
         logger.error(
           `Utility-model evaluation failed for task '${task.title}' (${task.id}); falling back to the default weight and the deterministic conflict keys: ${(error as Error).message}`,
         );
@@ -451,8 +471,13 @@ function extractJsonObject(reply: string): unknown {
 export function buildEvaluationPrompt(
   task: PlannerTask,
   projectName: string,
+  agentUserId?: string | null,
 ): string {
-  const comments = task.comments
+  const humanComments =
+    agentUserId !== undefined && agentUserId !== null
+      ? task.comments.filter((comment) => comment.userId !== agentUserId)
+      : task.comments;
+  const comments = humanComments
     .slice(-MAX_LATEST_COMMENTS)
     .map((comment) => `- ${trimText(comment.text, MAX_COMMENT_CHARS)}`);
   return [
@@ -473,6 +498,10 @@ export function buildEvaluationPrompt(
     "Latest comments:",
     comments.length > 0 ? comments.join("\n") : "(none)",
   ].join("\n");
+}
+
+function evaluationContentKey(prompt: string): string {
+  return createHash("sha256").update(prompt).digest("hex");
 }
 
 function trimText(text: string, maxLength: number): string {

@@ -44,6 +44,7 @@ const buildAction = (overrides: Partial<AgentAction> = {}): AgentAction => ({
   instruction: "",
   timeout: null,
   weight: null,
+  sessionContinuity: false,
   ...overrides,
 });
 

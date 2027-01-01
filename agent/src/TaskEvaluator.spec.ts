@@ -182,6 +182,7 @@ describe("TaskEvaluator", () => {
       expect(options).toEqual({
         model: "qwen3-flash",
         timeoutMs: 30000,
+        kind: "utility-eval",
         purpose: "utility-model evaluation 'Task t1'",
       });
     });
@@ -224,12 +225,174 @@ describe("TaskEvaluator", () => {
       await evaluator.evaluateTask(task, "Web");
       expect(mockCli.runPrompt).toHaveBeenCalledTimes(1);
 
-      // A task update invalidates the cache.
+      // A dateUpdated bump without content changes does not invalidate it.
       await evaluator.evaluateTask(
         { ...task, dateUpdated: "2026-09-11T00:00:00.000Z" },
         "Web",
       );
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(1);
+
+      // A real content change invalidates the cache.
+      await evaluator.evaluateTask(
+        { ...task, description: "Changed requirements" },
+        "Web",
+      );
       expect(mockCli.runPrompt).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the cache across dateUpdated, status, label and agent-comment churn", async () => {
+      const mockCli = buildMockCli();
+      mockCli.runPrompt.mockResolvedValue('{"weight": 0.5, "conflicts": [], "kind": "code-light"}');
+      const evaluator = buildEvaluator(mockCli);
+      const task = buildTask({
+        id: "t1",
+        comments: [
+          { id: "c1", userId: "human-1", text: "Please do it", dateCreated: "2026-09-01T00:00:00.000Z" },
+        ],
+      });
+
+      await evaluator.evaluateTask(task, "Web", undefined, "agent-user");
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(1);
+
+      const churned = {
+        ...task,
+        status: "In Progress",
+        labels: ["agent:started"],
+        dateUpdated: "2026-09-11T00:00:00.000Z",
+        comments: [
+          ...task.comments,
+          {
+            id: "c2",
+            userId: "agent-user",
+            text: "Agent summary comment",
+            dateCreated: "2026-09-11T00:00:00.000Z",
+          },
+        ],
+      };
+      await expect(
+        evaluator.evaluateTask(churned, "Web", undefined, "agent-user"),
+      ).resolves.toEqual({ weight: 0.5, conflicts: [], kind: "code-light" });
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(1);
+
+      // A new human comment changes the evaluation prompt and the cache key.
+      await evaluator.evaluateTask(
+        {
+          ...churned,
+          comments: [
+            ...churned.comments,
+            {
+              id: "c3",
+              userId: "human-1",
+              text: "Actually also update the docs",
+              dateCreated: "2026-09-12T00:00:00.000Z",
+            },
+          ],
+        },
+        "Web",
+        undefined,
+        "agent-user",
+      );
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(2);
+    });
+
+    it("invalidates the cache on title, description, project and human comment changes", async () => {
+      const mockCli = buildMockCli();
+      mockCli.runPrompt.mockResolvedValue('{"weight": 0.5, "conflicts": [], "kind": "code-light"}');
+      const evaluator = buildEvaluator(mockCli);
+      const task = buildTask({ id: "t1" });
+      await evaluator.evaluateTask(task, "Web", undefined, "agent-user");
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(1);
+
+      await evaluator.evaluateTask({ ...task, title: "New title" }, "Web", undefined, "agent-user");
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(2);
+
+      await evaluator.evaluateTask(
+        { ...task, title: "New title", description: "New description" },
+        "Web",
+        undefined,
+        "agent-user",
+      );
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(3);
+
+      await evaluator.evaluateTask(
+        { ...task, title: "New title", description: "New description" },
+        "Projects",
+        undefined,
+        "agent-user",
+      );
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(4);
+
+      await evaluator.evaluateTask(
+        {
+          ...task,
+          title: "New title",
+          description: "New description",
+          comments: [
+            { id: "c1", userId: "human-1", text: "New human comment", dateCreated: "2026-09-13T00:00:00.000Z" },
+          ],
+        },
+        "Projects",
+        undefined,
+        "agent-user",
+      );
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(5);
+    });
+
+    it("excludes agent-owned comments from the evaluation prompt only when the agent user is provided", () => {
+      const task = buildTask({
+        id: "t1",
+        comments: [
+          { id: "c1", userId: "human-1", text: "Human guidance", dateCreated: "2026-09-01T00:00:00.000Z" },
+          { id: "c2", userId: "agent-user", text: "Agent summary", dateCreated: "2026-09-02T00:00:00.000Z" },
+        ],
+      });
+      const withAgent = buildEvaluationPrompt(task, "Web", "agent-user");
+      expect(withAgent).toContain("Human guidance");
+      expect(withAgent).not.toContain("Agent summary");
+
+      // Legacy callers without agentUserId keep the exact prompt inputs.
+      const withoutAgent = buildEvaluationPrompt(task, "Web");
+      expect(withoutAgent).toContain("Human guidance");
+      expect(withoutAgent).toContain("Agent summary");
+      expect(buildEvaluationPrompt(task, "Web", null)).toBe(withoutAgent);
+    });
+
+    it("evaluateAll passes the agent user id to the prompt and cache key", async () => {
+      const mockCli = buildMockCli();
+      mockCli.runPrompt.mockResolvedValue('{"weight": 0.5, "conflicts": [], "kind": "code-light"}');
+      const evaluator = buildEvaluator(mockCli);
+      const task = buildTask({
+        id: "t1",
+        comments: [
+          { id: "c1", userId: "agent-user", text: "Agent summary", dateCreated: "2026-09-02T00:00:00.000Z" },
+        ],
+      });
+
+      await evaluator.evaluateAll(
+        [{ task, projectName: "Web" }],
+        { agentUserId: "agent-user" },
+      );
+      const prompt = mockCli.runPrompt.mock.calls[0]![0] as string;
+      expect(prompt).not.toContain("Agent summary");
+
+      // Agent comment churn on the next poll does not re-evaluate.
+      await evaluator.evaluateAll(
+        [
+          {
+            task: {
+              ...task,
+              dateUpdated: "2026-09-11T00:00:00.000Z",
+              comments: [
+                ...task.comments,
+                { id: "c2", userId: "agent-user", text: "Another agent comment", dateCreated: "2026-09-11T00:00:00.000Z" },
+              ],
+            },
+            projectName: "Web",
+          },
+        ],
+        { agentUserId: "agent-user" },
+      );
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(1);
     });
 
     it("falls back and logs once per content version when the model fails", async () => {
@@ -249,6 +412,17 @@ describe("TaskEvaluator", () => {
         String(call[0]).includes("Utility-model evaluation failed"),
       );
       expect(failureLogs).toHaveLength(1);
+
+      // A changed content is retried and logs its own failure once.
+      await evaluator.evaluateTask(
+        { ...task, description: "Different description" },
+        "Web",
+      );
+      expect(mockCli.runPrompt).toHaveBeenCalledTimes(2);
+      const failureLogsAfter = logSpy.mock.calls.filter((call) =>
+        String(call[0]).includes("Utility-model evaluation failed"),
+      );
+      expect(failureLogsAfter).toHaveLength(2);
     });
 
     it("falls back when the reply is not a valid evaluation", async () => {

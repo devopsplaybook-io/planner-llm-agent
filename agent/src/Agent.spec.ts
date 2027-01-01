@@ -163,6 +163,7 @@ const WILDCARD_ACTIONS: AgentActionsConfig = {
       instruction: "",
       timeout: null,
       weight: null,
+      sessionContinuity: false,
     },
   ],
 };
@@ -456,6 +457,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -507,6 +509,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -637,6 +640,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
         {
           project: "Docs*",
@@ -647,6 +651,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -695,6 +700,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -775,6 +781,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -1397,6 +1404,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1446,6 +1454,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1504,6 +1513,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1554,6 +1564,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1594,6 +1605,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1650,6 +1662,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: 1800,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1698,6 +1711,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: 1800,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1747,6 +1761,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1791,6 +1806,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -1829,6 +1845,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -2810,6 +2827,8 @@ describe("Agent", () => {
 
   it("should clean up the task folder immediately when the task reaches the cleanup status", async () => {
     const taskId = "48c603af-4725-47f5-ac4e-628e027291e8";
+    const sessionFile = path.join(dataDir, "sessions", `${taskId}.json`);
+    await fse.outputJson(sessionFile, { qoder: "session-id" });
     mockPlanner.listAssignedTasks.mockResolvedValue([
       {
         id: taskId,
@@ -2832,7 +2851,8 @@ describe("Agent", () => {
         !fse.pathExistsSync(path.join(dataDir, "tasks", taskId)) &&
         !fse.pathExistsSync(
           path.join(dataDir, "tasks", `${taskId}-Agent.md`),
-        ),
+        ) &&
+        !fse.pathExistsSync(sessionFile),
     );
     agent.stop();
   });
@@ -3164,6 +3184,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3220,6 +3241,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3271,6 +3293,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3323,6 +3346,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3364,6 +3388,7 @@ describe("Agent", () => {
           instruction: "Follow the coding guidelines",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3411,6 +3436,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3455,6 +3481,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3574,6 +3601,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: 1800,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3618,6 +3646,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3663,6 +3692,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3715,6 +3745,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: 1800,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -3993,6 +4024,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
           priority: "high",
         },
         {
@@ -4004,6 +4036,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -4076,6 +4109,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
           priority: "low",
         },
         {
@@ -4087,6 +4121,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -4160,6 +4195,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
           priority: "high",
         },
       ],
@@ -4287,6 +4323,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -4327,6 +4364,7 @@ describe("Agent", () => {
         instruction: "",
         timeout: null,
         weight: null,
+        sessionContinuity: false,
       },
     ];
 
@@ -4612,7 +4650,7 @@ describe("Agent", () => {
     expect(mockQoder.runPrompt).toHaveBeenCalledTimes(2);
     expect(mockQoder.runPrompt).toHaveBeenCalledWith(
       expect.stringContaining("Task title: Refactor the service"),
-      expect.objectContaining({ model: "utility-model" }),
+      expect.objectContaining({ model: "utility-model", kind: "utility-eval" }),
     );
     // The evaluated weight (0.5, normalized conflicts) shows in the log.
     expect(logSpy.mock.calls.some((call) =>
@@ -4780,6 +4818,7 @@ describe("Agent", () => {
             instruction: "",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       },
@@ -5535,6 +5574,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -5576,6 +5616,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -5621,6 +5662,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -5668,6 +5710,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -5713,6 +5756,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -5813,6 +5857,7 @@ describe("Agent", () => {
           instruction: "",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     };
@@ -6584,6 +6629,7 @@ describe("Agent", () => {
           instruction: "FIRST_INSTRUCTION",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
         {
           project: "W*",
@@ -6594,6 +6640,7 @@ describe("Agent", () => {
           instruction: "SECOND_INSTRUCTION",
           timeout: null,
           weight: null,
+          sessionContinuity: false,
         },
       ],
     });
@@ -6690,8 +6737,226 @@ describe("Agent", () => {
         instruction: "",
         timeout: null,
         weight: null,
+        sessionContinuity: false,
       },
     ],
+  });
+
+  describe("session continuity options", () => {
+    const sessionActions = (
+      overrides: Partial<AgentActionsConfig["actions"][number]> = {},
+    ): AgentActionsConfig => ({
+      defaultModel: "",
+      defaultTimeout: null,
+      actions: [
+        {
+          project: "",
+          statusStart: "To Do",
+          statusEnd: "Done",
+          trigger: "status",
+          model: "",
+          instruction: "",
+          timeout: null,
+          weight: null,
+          sessionContinuity: true,
+          ...overrides,
+        },
+      ],
+    });
+    const sessionStateFile = (taskId: string): string =>
+      path.join(dataDir, "sessions", `${taskId}.json`);
+
+    it("passes session continuity on the initial run and resumes it on adjustment rounds", async () => {
+      config.TASK_ADJUSTMENT_MAX_ROUNDS = 2;
+      const task = {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [] as unknown[],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      mockPlanner.getTask.mockResolvedValue({
+        ...task,
+        projectId: "",
+        priority: "medium",
+        dateUpdated: "2026-10-15T01:00:00.000Z",
+        comments: [
+          {
+            id: "comment-new",
+            userId: "user-2",
+            userName: "Alice",
+            text: "Please also update the docs",
+            dateCreated: "2026-10-15T00:30:00.000Z",
+          },
+        ],
+        dependencies: [],
+      });
+      mockQoder.performTask
+        .mockResolvedValueOnce("First run summary")
+        .mockResolvedValueOnce("Adjusted summary");
+
+      const agent = createAgent(sessionActions());
+      agent.start();
+      await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
+
+      expect(mockQoder.performTask).toHaveBeenCalledTimes(2);
+      const stateFile = sessionStateFile(TASK_1);
+      const initialOptions = mockQoder.performTask.mock.calls[0]![2] as TaskOptions;
+      expect(initialOptions).toMatchObject({
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: false,
+        forkSession: false,
+      });
+      const adjustmentOptions = mockQoder.performTask.mock.calls[1]![2] as TaskOptions;
+      expect(adjustmentOptions).toMatchObject({
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: false,
+      });
+      agent.stop();
+    });
+
+    it("does not resume an initial run and resumes/follows up comments only after an agent comment", async () => {
+      config.TASK_POLLING_INTERVAL = 1;
+      const task = {
+        id: TASK_1,
+        title: "Discuss the plan",
+        status: "Plan",
+        description: "Design the conversational flow",
+        comments: [] as unknown[],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      mockQoder.performTask.mockResolvedValue("Agent analysis");
+
+      const agent = createAgent(
+        sessionActions({
+          statusStart: "Plan",
+          statusEnd: null,
+          trigger: "comments",
+        }),
+      );
+      agent.start();
+      await waitFor(() => mockQoder.performTask.mock.calls.length === 1);
+      await waitFor(() =>
+        mockPlanner.addTaskComment.mock.calls.some(
+          (call) => String(call[1]).startsWith("Agent analysis"),
+        ),
+      );
+
+      const firstOptions = mockQoder.performTask.mock.calls[0]![2] as TaskOptions;
+      expect(firstOptions).toMatchObject({
+        sessionContinuity: true,
+        sessionStateFile: sessionStateFile(TASK_1),
+        resumeSession: false,
+        forkSession: false,
+      });
+      const postedSummary = mockPlanner.addTaskComment.mock.calls
+        .map((call) => call[1] as string)
+        .find((text) => text.startsWith("Agent analysis"))!;
+
+      task.comments = [
+        {
+          id: "c-start",
+          userId: "user-1",
+          userName: "Test User",
+          text: "Agent started working on this task",
+          dateCreated: "2026-10-19T12:00:00.000Z",
+        },
+        {
+          id: "c-summary",
+          userId: "user-1",
+          userName: "Test User",
+          text: postedSummary,
+          dateCreated: "2026-10-19T12:01:00.000Z",
+        },
+        {
+          id: "c-user",
+          userId: "user-2",
+          userName: "Alice",
+          text: "Please also cover the failure path",
+          dateCreated: "2026-10-19T12:02:00.000Z",
+        },
+      ];
+      await waitFor(() => mockQoder.performTask.mock.calls.length === 2);
+
+      const followUpOptions = mockQoder.performTask.mock.calls[1]![2] as TaskOptions;
+      expect(followUpOptions).toMatchObject({
+        sessionContinuity: true,
+        sessionStateFile: sessionStateFile(TASK_1),
+        resumeSession: true,
+        forkSession: true,
+      });
+      agent.stop();
+    });
+
+    it("resets resume and fork on the fallback run", async () => {
+      config.TASK_POLLING_INTERVAL = 1;
+      const task = {
+        id: TASK_1,
+        title: "Discuss the plan",
+        status: "Plan",
+        description: "Design the conversational flow",
+        comments: [
+          {
+            id: "c-agent",
+            userId: "user-1",
+            userName: "Test User",
+            text: "Agent summary",
+            dateCreated: "2026-10-19T12:00:00.000Z",
+          },
+          {
+            id: "c-human",
+            userId: "user-2",
+            userName: "Alice",
+            text: "Follow up question",
+            dateCreated: "2026-10-19T12:01:00.000Z",
+          },
+        ],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      mockQoder.performTask
+        .mockRejectedValueOnce(new Error("primary failure"))
+        .mockResolvedValueOnce("Fallback done");
+
+      const agent = createAgent(
+        sessionActions({
+          statusStart: "Plan",
+          statusEnd: null,
+          trigger: "comments",
+          model: "primary-model",
+          fallbackModel: "fallback-model",
+        }),
+      );
+      agent.start();
+      await waitFor(() =>
+        mockPlanner.addTaskComment.mock.calls.some(
+          (call) => String(call[1]).includes("Fallback done"),
+        ),
+      );
+
+      expect(mockQoder.performTask).toHaveBeenCalledTimes(2);
+      const primaryOptions = mockQoder.performTask.mock.calls[0]![2] as TaskOptions;
+      expect(primaryOptions).toMatchObject({
+        model: "primary-model",
+        sessionContinuity: true,
+        resumeSession: true,
+        forkSession: true,
+      });
+      const fallbackOptions = mockQoder.performTask.mock.calls[1]![2] as TaskOptions;
+      expect(fallbackOptions).toMatchObject({
+        model: "fallback-model",
+        sessionContinuity: true,
+        resumeSession: false,
+        forkSession: false,
+      });
+      agent.stop();
+    });
   });
 
   describe("comment-triggered actions", () => {
@@ -6833,6 +7098,7 @@ describe("Agent", () => {
             instruction: "IDEATION_INSTRUCTION",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
           {
             project: "Project*",
@@ -6843,6 +7109,7 @@ describe("Agent", () => {
             instruction: "IMPLEMENTATION_INSTRUCTION",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       });
@@ -6947,6 +7214,7 @@ describe("Agent", () => {
             instruction: "FIRST_INSTRUCTION",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
           {
             project: "*",
@@ -6957,6 +7225,7 @@ describe("Agent", () => {
             instruction: "SECOND_INSTRUCTION",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       });

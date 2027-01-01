@@ -196,4 +196,89 @@ describe("GeminiClient", () => {
       "Gemini CLI 'gemini' not found in PATH",
     );
   });
+  it("should start a new session with an explicit id and persist the reported session id", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) =>
+        callback(
+          null,
+          JSON.stringify({ response: "Done", session_id: "gemini-new" }),
+          "",
+        ),
+    );
+
+    await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "gemini-spec", "task-1-Agent.md"),
+      { sessionContinuity: true, sessionStateFile: stateFile },
+    );
+
+    const args = promptArgs();
+    const idIndex = args.indexOf("--session-id");
+    expect(idIndex).toBeGreaterThan(0);
+    expect(args[idIndex + 1]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(await fse.readJson(stateFile)).toEqual({
+      "gemini-cli": "gemini-new",
+    });
+  });
+
+  it("should resume the persisted session (fork falls back to resume) and extract token usage", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    await fse.outputJson(stateFile, { "gemini-cli": "persisted-id" });
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) =>
+        callback(
+          null,
+          JSON.stringify({
+            response: "Done",
+            stats: {
+              models: {
+                "gemini-2.5-pro": {
+                  tokens: { prompt: 100, cached: 20, candidates: 30, thought: 5 },
+                },
+              },
+            },
+          }),
+          "",
+        ),
+    );
+
+    await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "gemini-spec", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      },
+    );
+
+    const args = promptArgs();
+    expect(args).toContain("--resume");
+    expect(args[args.indexOf("--resume") + 1]).toBe("persisted-id");
+    expect(args).not.toContain("--fork-session");
+    expect(args).not.toContain("--session-id");
+    expect(
+      mockLogger.info.mock.calls.some(
+        (call) =>
+          String(call[0]).includes("Gemini session metrics (task)") &&
+          String(call[0]).includes("context_tokens=120") &&
+          String(call[0]).includes("session_id=persisted-id"),
+      ),
+    ).toBe(true);
+  });
+
 });
