@@ -1,7 +1,18 @@
 import * as fs from "fs-extra";
 import * as os from "os";
 import * as path from "path";
-import { Config, PLAIN_HTTP_WARNING, githubTokenEnvName } from "./Config";
+import {
+  Config,
+  DEFAULT_TASK_WORK_DIR_MAX_AGE_HOURS,
+  DEFAULT_TASK_WORK_DIR_MAX_BYTES,
+  DEFAULT_TMP_DIR_MAX_AGE_HOURS,
+  DEFAULT_WORKSPACE_CLEANUP_INTERVAL,
+  PLAIN_HTTP_WARNING,
+  githubTokenEnvName,
+  resolveBytes,
+  resolveHours,
+  resolveInterval,
+} from "./Config";
 import { clearConfigEnvironment } from "../jest.setup";
 
 // Share one mock function object between the spec and Config: fs-extra is a
@@ -51,6 +62,22 @@ describe("Config", () => {
       expect(config.TASK_SMART_SCHEDULING).toBe(true);
       expect(config.TASK_CONFLICT_MODE).toBe("repo");
       expect(config.TASK_ADJUSTMENT_MAX_ROUNDS).toBe(2);
+      expect(config.TMP_DIR_MAX_AGE_HOURS).toBe(
+        DEFAULT_TMP_DIR_MAX_AGE_HOURS,
+      );
+      expect(config.TASK_WORK_DIR_MAX_AGE_HOURS).toBe(
+        DEFAULT_TASK_WORK_DIR_MAX_AGE_HOURS,
+      );
+      expect(config.TASK_WORK_DIR_MAX_BYTES).toBe(
+        DEFAULT_TASK_WORK_DIR_MAX_BYTES,
+      );
+      expect(config.WORKSPACE_CLEANUP_INTERVAL).toBe(
+        DEFAULT_WORKSPACE_CLEANUP_INTERVAL,
+      );
+      expect(config.TMP_DIR_MAX_AGE_HOURS).toBe(24);
+      expect(config.TASK_WORK_DIR_MAX_AGE_HOURS).toBe(24);
+      expect(config.TASK_WORK_DIR_MAX_BYTES).toBe(512 * 1024 * 1024);
+      expect(config.WORKSPACE_CLEANUP_INTERVAL).toBe(3600);
       expect(config.TASK_LABELS).toBe(true);
       expect(config.TASK_RUNNING_LABEL).toBe("agent:running");
       expect(config.TASK_MODEL_LABEL_PREFIX).toBe("model:");
@@ -264,6 +291,39 @@ describe("Config", () => {
       await envConfig.reload();
       expect(envConfig.PLANNER_REFERENCE_TTL).toBe(45);
       expect(envConfig.TASK_DONE_SINCE_DAYS).toBe(30);
+
+      await fs.remove(tmpDir);
+    });
+
+    it("should load the workspace hygiene settings from the config file and environment", async () => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-config-"));
+      const configFile = path.join(tmpDir, "config.json");
+      await fs.writeJson(configFile, {
+        TMP_DIR_MAX_AGE_HOURS: 0,
+        TASK_WORK_DIR_MAX_AGE_HOURS: 48,
+        TASK_WORK_DIR_MAX_BYTES: 0,
+        WORKSPACE_CLEANUP_INTERVAL: 0,
+      });
+      process.env.CONFIG_FILE = configFile;
+
+      const config = new Config();
+      await config.reload();
+      // Explicit zeros are valid configured values (they disable the limit).
+      expect(config.TMP_DIR_MAX_AGE_HOURS).toBe(0);
+      expect(config.TASK_WORK_DIR_MAX_AGE_HOURS).toBe(48);
+      expect(config.TASK_WORK_DIR_MAX_BYTES).toBe(0);
+      expect(config.WORKSPACE_CLEANUP_INTERVAL).toBe(0);
+
+      process.env.TMP_DIR_MAX_AGE_HOURS = "12";
+      process.env.TASK_WORK_DIR_MAX_AGE_HOURS = "0";
+      process.env.TASK_WORK_DIR_MAX_BYTES = "1048576";
+      process.env.WORKSPACE_CLEANUP_INTERVAL = "600";
+      const envConfig = new Config();
+      await envConfig.reload();
+      expect(envConfig.TMP_DIR_MAX_AGE_HOURS).toBe(12);
+      expect(envConfig.TASK_WORK_DIR_MAX_AGE_HOURS).toBe(0);
+      expect(envConfig.TASK_WORK_DIR_MAX_BYTES).toBe(1048576);
+      expect(envConfig.WORKSPACE_CLEANUP_INTERVAL).toBe(600);
 
       await fs.remove(tmpDir);
     });
@@ -883,6 +943,87 @@ describe("Config", () => {
       expect(config.validate()).toEqual([
         "TASK_ATTACHMENT_MAX_BYTES must be a non-negative integer (0 disables the cap) (current value: '1.5')",
       ]);
+    });
+
+    it("should accept the workspace hygiene boundaries", () => {
+      for (const hours of [0, 24, 8760]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.TMP_DIR_MAX_AGE_HOURS = hours;
+        config.TASK_WORK_DIR_MAX_AGE_HOURS = hours;
+        expect(config.validate()).toEqual([]);
+      }
+      for (const bytes of [0, 512 * 1024 * 1024]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.TASK_WORK_DIR_MAX_BYTES = bytes;
+        expect(config.validate()).toEqual([]);
+      }
+      for (const interval of [0, 3600, 2147483]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.WORKSPACE_CLEANUP_INTERVAL = interval;
+        expect(config.validate()).toEqual([]);
+      }
+    });
+
+    it("should report an invalid TMP_DIR_MAX_AGE_HOURS", () => {
+      for (const value of [-1, 8761, 1.5, NaN]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.TMP_DIR_MAX_AGE_HOURS = value;
+        expect(config.validate()).toEqual([
+          `TMP_DIR_MAX_AGE_HOURS must be a non-negative integer of at most 8760 hours (0 disables the temporary-directory pruning) (current value: '${value}')`,
+        ]);
+      }
+    });
+
+    it("should report an invalid TASK_WORK_DIR_MAX_AGE_HOURS", () => {
+      for (const value of [-1, 8761, 1.5, NaN]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.TASK_WORK_DIR_MAX_AGE_HOURS = value;
+        expect(config.validate()).toEqual([
+          `TASK_WORK_DIR_MAX_AGE_HOURS must be a non-negative integer of at most 8760 hours (0 disables the age pruning) (current value: '${value}')`,
+        ]);
+      }
+    });
+
+    it("should report an invalid TASK_WORK_DIR_MAX_BYTES", () => {
+      for (const value of [-1, 1.5, NaN]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.TASK_WORK_DIR_MAX_BYTES = value;
+        expect(config.validate()).toEqual([
+          `TASK_WORK_DIR_MAX_BYTES must be a non-negative integer (0 disables the size cap) (current value: '${value}')`,
+        ]);
+      }
+    });
+
+    it("should report an invalid WORKSPACE_CLEANUP_INTERVAL", () => {
+      for (const value of [-1, 2147484, 1.5, NaN]) {
+        const config = new Config();
+        config.PLANNER_API_KEY = "key";
+        config.WORKSPACE_CLEANUP_INTERVAL = value;
+        expect(config.validate()).toEqual([
+          `WORKSPACE_CLEANUP_INTERVAL must be a non-negative integer of at most 2147483 seconds (0 disables the periodic sweep) (current value: '${value}')`,
+        ]);
+      }
+    });
+
+    it("should fall back to the default for invalid hot-reloaded workspace values", () => {
+      expect(resolveHours(48, 24)).toBe(48);
+      expect(resolveHours(0, 24)).toBe(0);
+      expect(resolveHours(-1, 24)).toBe(24);
+      expect(resolveHours(8761, 24)).toBe(24);
+      expect(resolveHours("48" as unknown, 24)).toBe(24);
+      expect(resolveBytes(1024, 512)).toBe(1024);
+      expect(resolveBytes(0, 512)).toBe(0);
+      expect(resolveBytes(-1, 512)).toBe(512);
+      expect(resolveInterval(0, 3600)).toBe(0);
+      expect(resolveInterval(600, 3600)).toBe(600);
+      expect(resolveInterval(2147484, 3600)).toBe(3600);
+      expect(resolveInterval(-1, 3600)).toBe(3600);
     });
 
     it("should accept a relative agent config folder", () => {
