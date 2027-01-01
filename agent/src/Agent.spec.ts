@@ -7,6 +7,7 @@ import {
   blockingDependencies,
   buildTaskLabel,
   commentsPickupPending,
+  compactAgentNotes,
   hasAgentComment,
   hasMatchingSummaryComment,
   isCanonicalTaskId,
@@ -202,6 +203,7 @@ type NotesWriter = {
   getTaskDir(taskId: string): string;
   getTaskNotesFile(taskId: string): string;
   getTaskSummaryFile(taskId: string): string;
+  agentUserId: string | null;
 };
 
 // Wait for the asynchronous processing chain (which performs real file I/O)
@@ -2369,6 +2371,273 @@ describe("Agent", () => {
     );
     expect(mockQoder.performTask).toHaveBeenCalledTimes(1);
     agent.stop();
+  });
+
+  it("should elide agent comments but keep user comments verbatim in the brief", async () => {
+    const agent = createAgent();
+    const writer = agent as unknown as NotesWriter;
+    writer.agentUserId = "user-1";
+    const task = notesTask([]);
+    const humanOne = `Please implement this carefully: ${"H".repeat(200)}`;
+    const humanTwo = "Follow-up question from the user";
+    task.comments = [
+      {
+        id: "comment-1",
+        userId: "user-2",
+        userName: "Alice",
+        text: humanOne,
+        dateCreated: "2026-09-02T00:00:00.000Z",
+      },
+      {
+        id: "comment-2",
+        userId: "user-1",
+        userName: "Agent",
+        text: `AGENT_SUMMARY_ONE ${"A".repeat(500)}`,
+        dateCreated: "2026-09-02T01:00:00.000Z",
+      },
+      {
+        id: "comment-3",
+        userId: "user-2",
+        userName: "Alice",
+        text: humanTwo,
+        dateCreated: "2026-09-02T02:00:00.000Z",
+      },
+      {
+        id: "comment-4",
+        userId: "user-1",
+        userName: "Agent",
+        text: `AGENT_SUMMARY_TWO ${"B".repeat(500)}`,
+        dateCreated: "2026-09-02T03:00:00.000Z",
+      },
+    ];
+    const notesFile = writer.getTaskNotesFile(task.id);
+
+    await writer.writeTaskNotes(task, notesFile, null);
+
+    const content = await fse.readFile(notesFile, "utf8");
+    expect(content).toContain(humanOne);
+    expect(content).toContain(humanTwo);
+    expect(content).not.toContain("AGENT_SUMMARY_ONE");
+    expect(content).not.toContain("AGENT_SUMMARY_TWO");
+    expect(content).toContain("agent comment omitted");
+    expect(content.match(/## Agent Notes/g)).toHaveLength(1);
+    expect(content.split(AGENT_NOTES_MARKER).length - 1).toBe(1);
+  });
+
+  it("should keep all comments verbatim when the agent user is unknown", async () => {
+    const agent = createAgent();
+    const writer = agent as unknown as NotesWriter;
+    writer.agentUserId = null;
+    const task = notesTask([]);
+    task.comments = [
+      {
+        id: "comment-1",
+        userId: "user-1",
+        userName: "Agent",
+        text: "AGENT_SUMMARY_UNELIDED",
+        dateCreated: "2026-09-02T00:00:00.000Z",
+      },
+      {
+        id: "comment-2",
+        userId: "user-2",
+        userName: "Alice",
+        text: "HUMAN_COMMENT",
+        dateCreated: "2026-09-02T01:00:00.000Z",
+      },
+    ];
+    const notesFile = writer.getTaskNotesFile(task.id);
+
+    await writer.writeTaskNotes(task, notesFile, null);
+
+    const content = await fse.readFile(notesFile, "utf8");
+    expect(content).toContain("AGENT_SUMMARY_UNELIDED");
+    expect(content).toContain("HUMAN_COMMENT");
+    expect(content).not.toContain("agent comment omitted");
+  });
+
+  it("should elide agent comments in the brief during polling", async () => {
+    config.TASK_STATUS_CLEANUP = "Archived";
+    mockPlanner.listAssignedTasks.mockResolvedValue([
+      {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [
+          {
+            id: "comment-1",
+            userId: "user-1",
+            userName: "Agent",
+            text: "AGENT_SUMMARY_POLLED",
+            dateCreated: "2026-09-02T00:00:00.000Z",
+          },
+          {
+            id: "comment-2",
+            userId: "user-2",
+            userName: "Alice",
+            text: "USER_COMMENT_POLLED",
+            dateCreated: "2026-09-02T01:00:00.000Z",
+          },
+        ],
+        attachments: [],
+      },
+    ]);
+    mockQoder.performTask.mockResolvedValue("Feature implemented");
+
+    const agent = createAgent();
+    agent.start();
+    await waitFor(() => mockPlanner.updateTaskStatus.mock.calls.length > 0);
+
+    const content = await fse.readFile(
+      path.join(dataDir, "tasks", `${TASK_1}-Agent.md`),
+      "utf8",
+    );
+    expect(content).not.toContain("AGENT_SUMMARY_POLLED");
+    expect(content).toContain("USER_COMMENT_POLLED");
+    expect(content).toContain("agent comment omitted");
+    agent.stop();
+  });
+
+  it("should trim oversized Agent Notes aged sections while keeping the latest", async () => {
+    const agent = createAgent();
+    const writer = agent as unknown as NotesWriter;
+    const notesFile = writer.getTaskNotesFile(TASK_1);
+    const sections = Array.from({ length: 10 }, (_, index) => {
+      const run = index + 1;
+      const marker =
+        run === 10 ? "LATEST_STATE" : `RUN_BODY_${String(run).padStart(2, "0")}`;
+      return `### Run ${run}\n\n${marker} ${"x".repeat(2000)}`;
+    });
+    await fse.ensureDir(path.dirname(notesFile));
+    await fse.writeFile(
+      notesFile,
+      `# Task: old\n\n${AGENT_NOTES_MARKER}\n\n## Agent Notes\n\n${sections.join("\n\n")}`,
+    );
+    const task = notesTask([]);
+
+    await writer.writeTaskNotes(task, notesFile, null);
+
+    const content = await fse.readFile(notesFile, "utf8");
+    const markerIndex = content.lastIndexOf(AGENT_NOTES_MARKER);
+    const notes = content.slice(markerIndex + AGENT_NOTES_MARKER.length);
+    expect(notes.length).toBeLessThanOrEqual(10000);
+    expect(content).not.toContain("RUN_BODY_01");
+    expect(content).toContain("LATEST_STATE");
+    expect(content).toContain("_Older Agent Notes sections were trimmed");
+    expect(content.match(/## Agent Notes/g)).toHaveLength(1);
+    expect(content.split(AGENT_NOTES_MARKER).length - 1).toBe(1);
+    expect(content).toContain("Add a feature");
+  });
+
+  it("should preserve within-budget Agent Notes unchanged", async () => {
+    const agent = createAgent();
+    const writer = agent as unknown as NotesWriter;
+    const notesFile = writer.getTaskNotesFile(TASK_1);
+    const preserved = "\n\n## Agent Notes\n\n### Run 1\n\nShort state\n";
+    await fse.ensureDir(path.dirname(notesFile));
+    await fse.writeFile(
+      notesFile,
+      `# Task: old\n\n${AGENT_NOTES_MARKER}${preserved}`,
+    );
+    const task = notesTask([]);
+
+    await writer.writeTaskNotes(task, notesFile, null);
+
+    const content = await fse.readFile(notesFile, "utf8");
+    expect(content.endsWith(preserved)).toBe(true);
+    expect(content).not.toContain("_Older Agent Notes sections were trimmed");
+  });
+
+  it("should truncate a single oversized latest Agent Notes section deterministically", async () => {
+    const agent = createAgent();
+    const writer = agent as unknown as NotesWriter;
+    const notesFile = writer.getTaskNotesFile(TASK_1);
+    const huge = `\n\n## Agent Notes\n\n### Only Run\n\nSTART_OF_LATEST ${"y".repeat(20000)}`;
+    await fse.ensureDir(path.dirname(notesFile));
+    await fse.writeFile(notesFile, `${AGENT_NOTES_MARKER}${huge}`);
+    const task = notesTask([]);
+
+    await writer.writeTaskNotes(task, notesFile, null);
+    const first = await fse.readFile(notesFile, "utf8");
+    await writer.writeTaskNotes(task, notesFile, null);
+    const second = await fse.readFile(notesFile, "utf8");
+
+    const markerIndex = first.lastIndexOf(AGENT_NOTES_MARKER);
+    const notes = first.slice(markerIndex + AGENT_NOTES_MARKER.length);
+    expect(notes.length).toBeLessThanOrEqual(10000);
+    expect(notes).toContain("## Agent Notes");
+    expect(notes).toContain("### Only Run");
+    expect(notes).toContain("START_OF_LATEST");
+    expect(notes).toContain("… [truncated]");
+    expect(notes).toContain("_Older Agent Notes sections were trimmed");
+    expect(first.match(/## Agent Notes/g)).toHaveLength(1);
+    expect(first.split(AGENT_NOTES_MARKER).length - 1).toBe(1);
+    expect(second).toBe(first);
+  });
+
+  it("should compact Agent Notes deterministically with compactAgentNotes", () => {
+    const small = "## Agent Notes\n\n### State\n\nEverything is fine";
+    expect(compactAgentNotes(small, 1000)).toBe(small);
+    expect(compactAgentNotes(small, small.length)).toBe(small);
+
+    const blocks = ["A", "B", "C"].map(
+      (name) => `### ${name}\n\n${name.repeat(300)}`,
+    );
+    const notes = `## Agent Notes\n\n${blocks.join("\n\n")}`;
+    // Overhead (prefix + truncation note + separator) leaves room for only
+    // the two newest blocks.
+    const maxChars = 800;
+    const compacted = compactAgentNotes(notes, maxChars);
+    expect(compacted.length).toBeLessThanOrEqual(maxChars);
+    expect(compacted).not.toContain("AAA");
+    expect(compacted).toContain("BBB");
+    expect(compacted).toContain("CCC");
+    expect(compacted.match(/## Agent Notes/g)).toHaveLength(1);
+    expect(compactAgentNotes(compacted, maxChars)).toBe(compacted);
+    expect(compactAgentNotes(notes, maxChars)).toBe(compacted);
+  });
+
+  it("should preserve newest notes when a user comment quotes the marker and notes are oversized", async () => {
+    const agent = createAgent();
+    const writer = agent as unknown as NotesWriter;
+    const notesFile = writer.getTaskNotesFile(TASK_1);
+    const quotedMarkerComment = `Please use this marker: ${AGENT_NOTES_MARKER}`;
+    const sections = Array.from({ length: 10 }, (_, index) => {
+      const run = index + 1;
+      const marker =
+        run === 10 ? "LATEST_STATE" : `RUN_BODY_${String(run).padStart(2, "0")}`;
+      return `### Run ${run}\n\n${marker} ${"z".repeat(2000)}`;
+    });
+    await fse.ensureDir(path.dirname(notesFile));
+    await fse.writeFile(
+      notesFile,
+      `# Task: old\n\n## Comments\n\n- **Alice**: ${quotedMarkerComment}\n\n${AGENT_NOTES_MARKER}\n\n## Agent Notes\n\n${sections.join("\n\n")}`,
+    );
+    const task = notesTask([]);
+    task.comments = [
+      {
+        id: "comment-1",
+        userId: "user-2",
+        userName: "Alice",
+        text: quotedMarkerComment,
+        dateCreated: "2026-09-02T00:00:00.000Z",
+      },
+    ];
+    writer.agentUserId = "user-1";
+
+    await writer.writeTaskNotes(task, notesFile, null);
+
+    const content = await fse.readFile(notesFile, "utf8");
+    expect(content).toContain(quotedMarkerComment);
+    expect(content.match(/## Attachments/g)).toHaveLength(1);
+    expect(content.match(/## Agent Notes/g)).toHaveLength(1);
+    expect(content.split(AGENT_NOTES_MARKER).length - 1).toBe(2);
+    expect(content.match(/LATEST_STATE/g)).toHaveLength(1);
+    expect(content).not.toContain("RUN_BODY_01");
+    const notes = content.slice(
+      content.lastIndexOf(AGENT_NOTES_MARKER) + AGENT_NOTES_MARKER.length,
+    );
+    expect(notes.length).toBeLessThanOrEqual(10000);
   });
 
   it("should reuse an attachment recorded in the manifest on the next brief", async () => {
