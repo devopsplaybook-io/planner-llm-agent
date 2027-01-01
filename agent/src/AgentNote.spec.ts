@@ -114,6 +114,20 @@ describe("AgentNote", () => {
       expect(qoder.runPrompt).toHaveBeenCalledTimes(1);
     });
 
+    it("should cap the note title at Planner's 200-character title limit", async () => {
+      config.AGENT_NAME = `agent-${"x".repeat(300)}`;
+      planner.listProjects.mockResolvedValue([project]);
+      planner.listNotes.mockResolvedValue([]);
+      qoder.runPrompt.mockResolvedValue("content");
+      planner.createNote.mockResolvedValue({ id: "n1" });
+
+      await agentNote.update();
+
+      const title = planner.createNote.mock.calls[0][1] as string;
+      expect(title).toHaveLength(200);
+      expect(title.startsWith("Planner LLM Agent: agent-")).toBe(true);
+    });
+
     it("labels the generation prompt as the agent note", async () => {
       planner.listProjects.mockResolvedValue([project]);
       planner.listNotes.mockResolvedValue([]);

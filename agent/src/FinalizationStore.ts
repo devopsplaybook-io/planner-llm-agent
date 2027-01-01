@@ -19,7 +19,10 @@ export interface FinalizationRecord {
   title: string;
   // Task content version (dateUpdated) observed when the record was created.
   contentVersion: string;
-  // Summary comment to post when the comment POST has not succeeded yet.
+  // Summary comment to post when the comment POST has not succeeded yet. It
+  // is always a single string (the persisted shape is unchanged): long
+  // summaries are split deterministically into ordered parts at send time, so
+  // a retry or a restart regenerates the same parts from it.
   summary: string;
   // End status to move the task to (snapshotted from the action); null in
   // the comments mode, where the finalization is comment-only (no status

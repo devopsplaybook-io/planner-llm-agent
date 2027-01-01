@@ -15,6 +15,9 @@ const MAX_RECENT_TASKS = 10;
 const MAX_QUEUED_TITLES_SHOWN = 5;
 const MAX_INSTRUCTION_SHOWN = 100;
 const NOTE_TITLE_PREFIX = "Planner LLM Agent: ";
+// Planner validates a note title like a task title (200 characters max): a
+// defensive cap keeps a very long AGENT_NAME from making the note write fail.
+const NOTE_TITLE_MAX_LENGTH = 200;
 // Ownership marker prepended to every generated note description (an HTML
 // comment, invisible when rendered): it proves the note was authored by the
 // agent, so a legacy bare-name note without it is treated as human-authored.
@@ -63,7 +66,10 @@ export class AgentNote {
 
   // The note title is user-friendly and contains the agent name.
   private get noteTitle(): string {
-    return `${NOTE_TITLE_PREFIX}${this.config.AGENT_NAME.trim()}`;
+    return `${NOTE_TITLE_PREFIX}${this.config.AGENT_NAME.trim()}`.slice(
+      0,
+      NOTE_TITLE_MAX_LENGTH,
+    );
   }
 
   // The note is enabled when an interval is configured and the target

@@ -758,6 +758,94 @@ describe("PlannerClient", () => {
     );
   });
 
+  it("should post a long comment as ordered parts each below the Planner limit", async () => {
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ id: "comment" }), { status: 201 }),
+    );
+    const paragraphs = Array.from(
+      { length: 280 },
+      (_, index) => `Paragraph ${index}: ${"word ".repeat(60)}\n\n`,
+    ).join("");
+    expect(paragraphs.length).toBeGreaterThan(48_000);
+
+    const client = new PlannerClient(config);
+    await client.addTaskComment("task-1", paragraphs);
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
+    const bodies = fetchMock.mock.calls.map(
+      (call) => JSON.parse((call[1] as RequestInit).body as string).text as string,
+    );
+    bodies.forEach((text, index) => {
+      expect(text.length).toBeLessThanOrEqual(50_000);
+      expect(text.startsWith(`(part ${index + 1}/${bodies.length})\n\n`)).toBe(
+        true,
+      );
+    });
+    const rejoined = bodies
+      .map((text) => text.replace(/^\(part \d+\/\d+\)\n\n/, ""))
+      .join("");
+    expect(rejoined).toBe(paragraphs);
+  });
+
+  it("should retry a rejected comment once with a truncated payload", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: "Invalid: text (must be at most 10000 characters)",
+          }),
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: "comment" }), { status: 201 }),
+      );
+
+    const client = new PlannerClient(config);
+    await expect(
+      client.addTaskComment("task-1", "a".repeat(20_000)),
+    ).resolves.toBeUndefined();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const retried = JSON.parse(
+      (fetchMock.mock.calls[1][1] as RequestInit).body as string,
+    ).text as string;
+    expect(retried.length).toBeLessThanOrEqual(10_000);
+    expect(retried).toContain("truncated");
+    expect(retried).toContain("task documentation file");
+  });
+
+  it("should propagate a persistent validation 400 after the truncation retry", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: "Invalid: text (must be at most 10000 characters)",
+        }),
+        { status: 400 },
+      ),
+    );
+
+    const client = new PlannerClient(config);
+    await expect(
+      client.addTaskComment("task-1", "a".repeat(20_000)),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("should propagate a validation 400 without a reported limit immediately", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ error: "Invalid: text" }), { status: 400 }),
+    );
+
+    const client = new PlannerClient(config);
+    await expect(
+      client.addTaskComment("task-1", "a".repeat(20_000)),
+    ).rejects.toMatchObject({ status: 400 });
+    // Nothing was truncated: the payload is below the 50,000-character guard.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("should update a task status", async () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ id: "task-1" }), { status: 201 }),
