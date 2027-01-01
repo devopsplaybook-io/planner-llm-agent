@@ -29,7 +29,13 @@ import { CLI_AGENT_NAMES, MAX_DELAY_SECONDS } from "./Config";
  * comment lands; statusEnd is then null). The optional fallbackAgent and
  * fallbackModel define the fallback run used when the primary run of the
  * task fails (a CLI error or a timeout): the task is then re-run once with
- * the fallback agent and model before the failure is reported.
+ * the fallback agent and model before the failure is reported. The optional
+ * sessionContinuity opts the action into CLI session continuity: the first
+ * run starts a CLI session whose id is persisted per task, adjustment rounds
+ * resume it and comments-mode follow-ups resume or fork it (opt-in, default
+ * false: a resumed context starts large and costs more per request). The
+ * weight, when set, is an explicit scheduling weight hint: the task is not
+ * pre-evaluated by the utility model.
  */
 export interface AgentAction {
   project: string;
@@ -49,6 +55,7 @@ export interface AgentAction {
   instruction: string;
   timeout: number | null;
   weight: number | null;
+  sessionContinuity: boolean;
 }
 
 /**
@@ -104,10 +111,11 @@ export interface AgentActionsConfig {
  *     timeout: <seconds>
  *     weight: <number>
  *     priority: <high|medium|low>
+ *     session_continuity: <true|false>
  *
  * 'default' and per-action 'agent'/'model'/'instruction'/'timeout'/'weight'/
  * 'status_error'/'status_in_progress'/'status_abort'/'priority'/'trigger'/
- * 'fallback_agent'/'fallback_model' are optional; 'project' is optional too: a
+ * 'session_continuity'/'fallback_agent'/'fallback_model' are optional; 'project' is optional too: a
  * missing, null or empty project matches any project, and a non-empty project
  * is a glob pattern where '*' matches any sequence of characters. The
  * optional 'fallback_agent'/'fallback_model' (per action, with
@@ -303,6 +311,7 @@ export function parseAgentActions(content: string): AgentActionsConfig {
             "timeout",
             "weight",
             "priority",
+            "session_continuity",
           ].includes(key)
         ) {
           errors.push(`actions[${index}] has unknown field '${key}'`);
@@ -428,6 +437,12 @@ export function parseAgentActions(content: string): AgentActionsConfig {
         `actions[${index}].priority`,
         errors,
       );
+      const sessionContinuity = readBoolean(
+        action,
+        "session_continuity",
+        `actions[${index}].session_continuity`,
+        errors,
+      );
       if (statusStart !== null) {
         // Same-mode duplicates are rejected outright; a cross-mode pair
         // (same project and start status) passes this check so the more
@@ -458,6 +473,7 @@ export function parseAgentActions(content: string): AgentActionsConfig {
           instruction: resolveInstruction(instruction, instructions) ?? "",
           timeout: timeout,
           weight: weight,
+          sessionContinuity: sessionContinuity,
         };
         config.actions.push(action);
         parsed.push({ index, action });
@@ -726,6 +742,26 @@ function readAgent(
     return null;
   }
   return selector;
+}
+
+// Reads an optional boolean field; missing fields report the default
+// (false). A non-boolean value always produces a validation error so typos
+// fail fast at startup (a quoted "true" string is rejected).
+function readBoolean(
+  source: Record<string, unknown>,
+  field: string,
+  label: string,
+  errors: string[],
+): boolean {
+  const value = source[field];
+  if (value === undefined) {
+    return false;
+  }
+  if (typeof value !== "boolean") {
+    errors.push(`'${label}' must be a boolean (true or false)`);
+    return false;
+  }
+  return value;
 }
 
 // Reads an optional queue priority of an action: high, medium or low

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fse from "fs-extra";
 import * as path from "path";
 import type { AgentActionsConfig } from "../AgentActions";
@@ -14,13 +15,19 @@ import {
 import { CliAbortedError, ExecFileError, extractErrorDetail, isCliAbortError, runCli, RunCliOptions } from "../CliUtils";
 import { OTelLogger, OTelTracer } from "../OTelContext";
 import type { PlannerTask } from "../PlannerClient";
-import { CliAgentClient, PromptOptions, TaskOptions } from "./CliAgent";
+import { CliAgentClient, PromptKind, PromptOptions, TaskOptions } from "./CliAgent";
+import { CliUsageMetrics } from "./CliOutput";
 
 const logger = OTelLogger().createModuleLogger("cli-agent");
 
 const AUTH_CHECK_TIMEOUT_MS = 120000;
 const PROMPT_TIMEOUT_MS = 600000;
 export const PROBE_PROMPT = "Reply with exactly: OK";
+// Lean system prompt for standalone helper prompts (utility-model
+// evaluations, agent note, auth probe): replaces the full coding-agent
+// system prompt where the CLI supports it.
+export const LEAN_HELPER_SYSTEM_PROMPT =
+  "You are a concise assistant. Answer the user's request directly without using tools.";
 
 // A failed (or empty) model listing is cached this long before it is
 // retried: a broken listing costs up to AUTH_CHECK_TIMEOUT_MS on every task
@@ -145,6 +152,55 @@ export abstract class BaseCliAgent implements CliAgentClient {
   // the current run).
   protected onInvocationSettled(_args: string[]): void {}
 
+  // Arguments of a standalone helper prompt (utility-model evaluation,
+  // agent note, auth probe). Defaults to the task arguments; adapters override
+  // it with the leanest invocation their CLI supports.
+  protected buildStandalonePromptArgs(
+    prompt: string,
+    model: string | null,
+  ): string[] {
+    return this.buildPromptArgs(prompt, model);
+  }
+
+  // Session continuity hooks: adapters without session support keep the
+  // no-op defaults (null arguments, no extracted session id).
+  protected buildSessionArgs(
+    _mode: "new" | "resume" | "fork",
+    _id: string,
+  ): string[] | null {
+    return null;
+  }
+
+  protected extractSessionId(_stdout: string): string | null {
+    return null;
+  }
+
+  protected sessionContinuitySupported(): boolean {
+    return this.buildSessionArgs("resume", "probe-id") !== null;
+  }
+
+  protected buildPromptInvocation(
+    prompt: string,
+    model: string | null,
+    session?: { mode: "new" | "resume" | "fork"; id: string },
+  ): string[] {
+    const args = this.buildPromptArgs(prompt, model);
+    if (session === undefined) {
+      return args;
+    }
+    const sessionArgs = this.buildSessionArgs(session.mode, session.id);
+    return sessionArgs === null ? args : [...args, ...sessionArgs];
+  }
+
+  // Structured usage/context metrics reported by the CLI output (empty when
+  // the CLI reports none).
+  protected async extractSessionUsage(
+    _result: { stdout: string; stderr: string },
+    _args?: string[],
+  ): Promise<CliUsageMetrics> {
+    return {};
+  }
+
   // Usage metric reported by this run (credits balance, cost, ...); null
   // when the CLI does not report one.
   protected abstract extractUsage(stdout: string): number | null;
@@ -207,7 +263,11 @@ export abstract class BaseCliAgent implements CliAgentClient {
     const span = OTelTracer().startSpan(`${this.name}-client.check-authentication`);
     // Apply the default model to the probe too, so a misconfigured model
     // fails fast at startup instead of on the first task.
+    const model = this.defaultModel();
+    const modelLabel = model.length > 0 ? model : "auto";
     const args = this.buildAuthCheckArgs(PROBE_PROMPT);
+    const startedAt = Date.now();
+    let recorded = false;
     try {
       const result = await this.runAgentCli(args, {
         timeout: AUTH_CHECK_TIMEOUT_MS,
@@ -231,6 +291,30 @@ export abstract class BaseCliAgent implements CliAgentClient {
           `${this.usageLabel()} at startup: ${this.formatUsage(usage)}`,
         );
       }
+      const probeUsage = await this.extractSessionUsage(result, args).catch(
+        () => ({}),
+      );
+      this.recordSessionMetrics(
+        "auth-probe",
+        "success",
+        modelLabel,
+        Date.now() - startedAt,
+        probeUsage,
+        [span],
+      );
+      recorded = true;
+    } catch (error) {
+      if (!recorded) {
+        this.recordSessionMetrics(
+          "auth-probe",
+          isCliTimeoutError(error) ? "timeout" : "error",
+          modelLabel,
+          Date.now() - startedAt,
+          {},
+          [span],
+        );
+      }
+      throw error;
     } finally {
       this.onInvocationSettled(args);
       span.end();
@@ -264,6 +348,8 @@ export abstract class BaseCliAgent implements CliAgentClient {
       );
       let model: { model: string; source: string } | null = null;
       let promptArgs: string[] = [];
+      let prompt = "";
+      let session: { mode: "new" | "resume" | "fork"; id: string } | undefined;
       let usageBefore: number | null = null;
       try {
         // Remove any summary file left over from a previous run so only the
@@ -273,7 +359,7 @@ export abstract class BaseCliAgent implements CliAgentClient {
         } catch {
           // Non-fatal: the CLI overwrites the file anyway.
         }
-        const prompt = await this.buildTaskPrompt(notesFile, workingDir, options);
+        prompt = await this.buildTaskPrompt(notesFile, workingDir, options);
         // The model of the matching action or the actions default model; the
         // task description still takes priority over both.
         model = resolveModel(task, options?.model?.trim() ?? "");
@@ -283,7 +369,12 @@ export abstract class BaseCliAgent implements CliAgentClient {
           );
           await this.warnIfModelInvalid(model.model);
         }
-        promptArgs = this.buildPromptArgs(prompt, model?.model ?? null);
+        session = await this.resolveTaskSession(options);
+        promptArgs = this.buildPromptInvocation(
+          prompt,
+          model?.model ?? null,
+          session,
+        );
         args = promptArgs;
         usageBefore = await this.readUsage();
         logger.info(
@@ -302,10 +393,11 @@ export abstract class BaseCliAgent implements CliAgentClient {
       sessionModel = model?.model ?? "auto";
       const sessionStartedAt = Date.now();
       const configuredMs = this.taskTimeoutSeconds(options) * 1000;
-      const effectiveMs =
+      const effectiveMsFor = (): number =>
         options?.deadlineMs !== undefined
           ? Math.min(configuredMs, options.deadlineMs - Date.now())
           : configuredMs;
+      const effectiveMs = effectiveMsFor();
       const cliRunSpan = OTelTracer().startSpan(
         `${this.name}-client.perform-task.cli-run`,
         span,
@@ -316,34 +408,96 @@ export abstract class BaseCliAgent implements CliAgentClient {
         stageSpan.setAttribute("timeout_seconds", Math.max(0, effectiveMs) / 1000);
       }
       let result: { stdout: string; stderr: string };
+      let currentArgs = promptArgs;
       try {
-        if (effectiveMs <= 0) {
-          throw new CliTimeoutError(
-            `${this.displayName} task execution timed out after ${timeoutSecondsLabel(effectiveMs)} seconds`,
-            { cause: new Error("task timeout budget exhausted") },
-          );
+        let retriedFresh = false;
+        for (;;) {
+          const remainingMs = effectiveMsFor();
+          if (remainingMs <= 0) {
+            throw new CliTimeoutError(
+              `${this.displayName} task execution timed out after ${timeoutSecondsLabel(remainingMs)} seconds`,
+              { cause: new Error("task timeout budget exhausted") },
+            );
+          }
+          try {
+            result = await this.runAgentCli(
+              currentArgs,
+              {
+                timeout: remainingMs,
+                windowsHide: true,
+                cwd: workingDir,
+                maxBuffer: MAX_BUFFER_BYTES,
+                killProcessGroup: true,
+                abortSignal: options?.abortSignal,
+              },
+              "task execution",
+            );
+            args = currentArgs;
+            break;
+          } catch (error) {
+            const failedSession = session;
+            const canRetryFresh =
+              !retriedFresh &&
+              failedSession !== undefined &&
+              (failedSession.mode === "resume" ||
+                failedSession.mode === "fork") &&
+              !isCliAbortError(error) &&
+              !isCliTimeoutError(error);
+            if (canRetryFresh === false || failedSession === undefined || effectiveMsFor() < 1000) {
+              throw error;
+            }
+            logger.warn(
+              `${this.displayName} session ${failedSession.mode} '${failedSession.id}' failed (${(error as Error).message}); retrying with a fresh session`,
+            );
+            this.onInvocationSettled(currentArgs);
+            session = { mode: "new", id: randomUUID() };
+            currentArgs = this.buildPromptInvocation(
+              prompt,
+              model?.model ?? null,
+              session,
+            );
+            args = currentArgs;
+            retriedFresh = true;
+          }
         }
-        result = await this.runAgentCli(
-          promptArgs,
-          {
-            timeout: effectiveMs,
-            windowsHide: true,
-            cwd: workingDir,
-            maxBuffer: MAX_BUFFER_BYTES,
-            killProcessGroup: true,
-            abortSignal: options?.abortSignal,
-          },
-          "task execution",
-        );
         outcome = "success";
         cliRunSpan.setAttribute("outcome", "success");
         span.setAttribute("outcome", "success");
-        this.sessionMetrics.record({
-          agent: this.name,
-          model: sessionModel,
-          durationMs: Date.now() - sessionStartedAt,
-          status: "success",
-        });
+        const usage = await this.extractSessionUsage(result, currentArgs).catch(
+          () => ({}),
+        );
+        const extractedId = this.extractSessionId(result.stdout);
+        const persistedSessionId = this.resolveSessionIdToPersist(
+          session,
+          extractedId,
+        );
+        if (
+          session !== undefined &&
+          persistedSessionId !== null &&
+          options?.sessionStateFile !== undefined
+        ) {
+          await this.writeSessionState(
+            options.sessionStateFile,
+            this.name,
+            persistedSessionId,
+          );
+        }
+        if (session !== undefined) {
+          logger.info(
+            `${this.displayName} session ${session.mode}: ${
+              extractedId ?? persistedSessionId ?? session.id
+            }`,
+          );
+        }
+        this.recordSessionMetrics(
+          "task",
+          "success",
+          sessionModel,
+          Date.now() - sessionStartedAt,
+          usage,
+          [span, cliRunSpan],
+          extractedId ?? session?.id,
+        );
       } catch (error) {
         outcome = isCliAbortError(error)
           ? "aborted"
@@ -353,12 +507,15 @@ export abstract class BaseCliAgent implements CliAgentClient {
         cliRunSpan.setAttribute("outcome", outcome);
         span.setAttribute("outcome", outcome);
         cliRunSpan.recordException(error as Error);
-        this.sessionMetrics.record({
-          agent: this.name,
-          model: sessionModel,
-          durationMs: Date.now() - sessionStartedAt,
-          status: isCliTimeoutError(error) ? "timeout" : "error",
-        });
+        this.recordSessionMetrics(
+          "task",
+          isCliTimeoutError(error) ? "timeout" : "error",
+          sessionModel,
+          Date.now() - sessionStartedAt,
+          {},
+          [span, cliRunSpan],
+          session?.id,
+        );
         throw error;
       } finally {
         cliRunSpan.end();
@@ -466,7 +623,9 @@ export abstract class BaseCliAgent implements CliAgentClient {
   ): Promise<string> {
     const span = OTelTracer().startSpan(`${this.name}-client.run-prompt`);
     const model = options?.model?.trim() || this.defaultModel();
-    const args = this.buildPromptArgs(
+    const modelLabel = model.length > 0 ? model : "auto";
+    const kind = options?.kind ?? "prompt";
+    const args = this.buildStandalonePromptArgs(
       prompt,
       model.length > 0 ? model : null,
     );
@@ -476,6 +635,8 @@ export abstract class BaseCliAgent implements CliAgentClient {
     // evaluations, ...).
     const purpose = options?.purpose?.trim() ?? "";
     const purposeSuffix = purpose.length > 0 ? ` (${purpose})` : "";
+    const startedAt = Date.now();
+    let recorded = false;
     try {
       const usageBefore = await this.readUsage();
       logger.info(
@@ -495,13 +656,207 @@ export abstract class BaseCliAgent implements CliAgentClient {
         `${this.usageLabel()} after prompt${purposeSuffix}: ${formatUsageValue(usageAfter)}`,
       );
       const reply = await this.parseReply(result, args);
+      const usage = await this.extractSessionUsage(result, args).catch(
+        () => ({}),
+      );
+      this.recordSessionMetrics(
+        kind,
+        "success",
+        modelLabel,
+        Date.now() - startedAt,
+        usage,
+        [span],
+      );
+      recorded = true;
       if (reply !== null && reply.length > 0) {
         return reply;
       }
       return result.stdout.trim();
+    } catch (error) {
+      if (!recorded) {
+        this.recordSessionMetrics(
+          kind,
+          isCliTimeoutError(error) ? "timeout" : "error",
+          modelLabel,
+          Date.now() - startedAt,
+          {},
+          [span],
+        );
+      }
+      throw error;
     } finally {
       this.onInvocationSettled(args);
       span.end();
+    }
+  }
+
+  // Session continuity state is a per-task JSON map of agent name to CLI
+  // session id: missing or corrupt files are treated as empty (non-fatal).
+  private async resolveTaskSession(
+    options?: TaskOptions,
+  ): Promise<{ mode: "new" | "resume" | "fork"; id: string } | undefined> {
+    if (
+      options?.sessionContinuity !== true ||
+      options?.sessionStateFile === undefined ||
+      options.sessionStateFile.trim().length === 0 ||
+      !this.sessionContinuitySupported()
+    ) {
+      return undefined;
+    }
+    const sessions = await this.readSessionState(options.sessionStateFile);
+    const persisted = sessions[this.name];
+    let session: { mode: "new" | "resume" | "fork"; id: string };
+    if (
+      options.resumeSession === true &&
+      typeof persisted === "string" &&
+      persisted.length > 0 &&
+      this.buildSessionArgs("resume", persisted) !== null
+    ) {
+      const forkSupported =
+        options.forkSession === true &&
+        this.buildSessionArgs("fork", persisted) !== null;
+      session = { mode: forkSupported ? "fork" : "resume", id: persisted };
+    } else {
+      session = { mode: "new", id: randomUUID() };
+    }
+    logger.info(
+      `${this.displayName} session continuity: ${session.mode} session '${session.id}'`,
+    );
+    return session;
+  }
+
+  private resolveSessionIdToPersist(
+    session: { mode: "new" | "resume" | "fork"; id: string } | undefined,
+    extractedId: string | null,
+  ): string | null {
+    if (session === undefined) {
+      return null;
+    }
+    if (extractedId !== null) {
+      return extractedId;
+    }
+    if (session.mode === "resume") {
+      return session.id;
+    }
+    if (session.mode === "new") {
+      return this.buildSessionArgs("new", session.id) !== null
+        ? session.id
+        : null;
+    }
+    return null;
+  }
+
+  private async readSessionState(file: string): Promise<Record<string, string>> {
+    try {
+      const content: unknown = await fse.readJson(file);
+      if (
+        content === null ||
+        typeof content !== "object" ||
+        Array.isArray(content)
+      ) {
+        return {};
+      }
+      const sessions: Record<string, string> = {};
+      for (const [agent, value] of Object.entries(
+        content as Record<string, unknown>,
+      )) {
+        if (typeof value === "string" && value.trim().length > 0) {
+          sessions[agent] = value.trim();
+        }
+      }
+      return sessions;
+    } catch {
+      return {};
+    }
+  }
+
+  private async writeSessionState(
+    file: string,
+    agent: string,
+    sessionId: string,
+  ): Promise<void> {
+    try {
+      const sessions = await this.readSessionState(file);
+      sessions[agent] = sessionId;
+      await writeJsonAtomic(file, sessions);
+    } catch (error) {
+      logger.warn(
+        `${this.displayName} failed to persist session state '${file}': ${(error as Error).message}`,
+      );
+    }
+  }
+
+  private recordSessionMetrics(
+    kind: PromptKind,
+    status: "success" | "error" | "timeout",
+    model: string,
+    durationMs: number,
+    usage: CliUsageMetrics,
+    spans: { setAttribute(key: string, value: unknown): unknown }[] = [],
+    sessionId?: string,
+  ): void {
+    try {
+      this.sessionMetrics.record({
+        agent: this.name,
+        model,
+        durationMs,
+        status,
+        kind,
+        credits: usage.credits,
+        costUsd: usage.costUsd,
+        contextTokens: usage.contextTokens,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheWriteTokens: usage.cacheWriteTokens,
+        turns: usage.turns,
+      });
+    } catch {
+      // Best-effort: metrics are diagnostics only.
+    }
+    const parts: string[] = [`status=${status}`];
+    if (isFiniteNumber(usage.credits)) {
+      parts.push(`credits=${usage.credits.toFixed(2)}`);
+    }
+    if (isFiniteNumber(usage.costUsd)) {
+      parts.push(`cost_usd=${usage.costUsd.toFixed(2)}`);
+    }
+    if (isFiniteNumber(usage.contextTokens)) {
+      parts.push(`context_tokens=${Math.round(usage.contextTokens)}`);
+    }
+    if (isFiniteNumber(usage.turns)) {
+      parts.push(`turns=${usage.turns}`);
+    }
+    if (sessionId !== undefined) {
+      parts.push(`session_id=${sessionId}`);
+    }
+    logger.info(
+      `${this.displayName} session metrics (${kind}): ${parts.join(" ")}`,
+    );
+    const attributes: [string, number | string][] = [];
+    if (isFiniteNumber(usage.credits)) {
+      attributes.push(["credits", usage.credits]);
+    }
+    if (isFiniteNumber(usage.costUsd)) {
+      attributes.push(["cost_usd", usage.costUsd]);
+    }
+    if (isFiniteNumber(usage.contextTokens)) {
+      attributes.push(["context_tokens", usage.contextTokens]);
+    }
+    if (isFiniteNumber(usage.turns)) {
+      attributes.push(["turns", usage.turns]);
+    }
+    if (sessionId !== undefined && sessionId.length > 0) {
+      attributes.push(["session_id", sessionId]);
+    }
+    try {
+      for (const stageSpan of spans) {
+        for (const [key, value] of attributes) {
+          stageSpan.setAttribute(key, value);
+        }
+      }
+    } catch {
+      // Best-effort: tracing is diagnostics only.
     }
   }
 
@@ -771,6 +1126,10 @@ export function extractTaskModel(description: string): string | null {
 
 function formatUsageValue(usage: number | null): string {
   return usage !== null ? usage.toFixed(2) : "unknown";
+}
+
+function isFiniteNumber(value: number | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value);
 }
 
 // Compact elapsed-time rendering for the report footer (23m, 1h05m).

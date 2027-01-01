@@ -86,6 +86,32 @@ describe("checkConfig", () => {
     );
   });
 
+  it("prints the session_continuity state and weight of each action", async () => {
+    const filePath = path.join(tmpDir, "llm-agent.yaml");
+    await fse.outputFile(
+      filePath,
+      [
+        "actions:",
+        "  - project: Web",
+        "    status_start: To Do",
+        "    status_end: Done",
+        "    session_continuity: true",
+        "    weight: 0.5",
+        "  - project: Backend",
+        "    status_start: To Do",
+        "    status_end: Done",
+      ].join("\n"),
+    );
+
+    await expect(run(filePath)).resolves.toBe(0);
+    const logs = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(logs).toContain("session_continuity: enabled");
+    expect(logs).toContain("session_continuity: off");
+    expect(logs).toContain("weight: 0.5");
+    expect(logs).toContain("weight: auto");
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
   it("exits 0 for a missing file", async () => {
     await expect(
       run(path.join(tmpDir, "missing.yaml")),

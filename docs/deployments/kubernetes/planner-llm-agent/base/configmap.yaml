@@ -26,8 +26,16 @@ data:
         # timeout: 1800
         # Scheduling weight of the tasks handled by this action: a number
         # greater than 0 and at most 1 (optional, default 1; see the
-        # "Parallel scheduling" section of the README).
+        # "Parallel scheduling" section of the README). An explicit weight
+        # (or an agent-weight: line in the task description) skips the
+        # utility-model pre-evaluation for the task.
         # weight: 0.5
+        # Opt in to per-task CLI session continuity (optional, default
+        # false): persists a per-task session id, resumes adjustment rounds
+        # and resumes or forks follow-up runs of comment-triggered tasks.
+        # Ignored by CLIs without session support. See the "Agent actions"
+        # section of the README.
+        # session_continuity: true
         # Queue priority of the tasks handled by this action: high, medium
         # or low (optional, overrides the task priority; see the "Agent
         # actions" section of the README).

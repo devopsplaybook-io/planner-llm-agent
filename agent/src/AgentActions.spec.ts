@@ -43,6 +43,7 @@ describe("AgentActions", () => {
             instruction: "Follow the guidelines",
             timeout: 1800,
             weight: null,
+            sessionContinuity: false,
           },
           {
             project: "Backend",
@@ -53,6 +54,7 @@ describe("AgentActions", () => {
             instruction: "",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       });
@@ -400,6 +402,7 @@ describe("AgentActions", () => {
             instruction: "",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       });
@@ -724,6 +727,41 @@ describe("AgentActions", () => {
       );
     });
 
+    it("should parse session_continuity with the default false", () => {
+      const config = parseAgentActions(
+        [
+          "actions:",
+          "  - project: Web",
+          "    status_start: To Do",
+          "    status_end: Done",
+          "  - project: Backend",
+          "    status_start: To Do",
+          "    status_end: Done",
+          "    session_continuity: true",
+        ].join("\n"),
+      );
+      expect(config.actions[0].sessionContinuity).toBe(false);
+      expect(config.actions[1].sessionContinuity).toBe(true);
+    });
+
+    it("should throw on non-boolean session_continuity values", () => {
+      const failure = (value: string): (() => unknown) => () =>
+        parseAgentActions(
+          [
+            "actions:",
+            "  - project: Web",
+            "    status_start: To Do",
+            "    status_end: Done",
+            `    session_continuity: ${value}`,
+          ].join("\n"),
+        );
+      for (const value of ['"true"', '"yes"', "1"]) {
+        expect(failure(value)).toThrow(
+          /'actions\[0\]\.session_continuity' must be a boolean \(true or false\)/,
+        );
+      }
+    });
+
     it("should parse the action priority", () => {
       const config = parseAgentActions(
         [
@@ -907,6 +945,7 @@ describe("AgentActions", () => {
             model: "",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ]);
       });
@@ -1390,6 +1429,7 @@ describe("AgentActions", () => {
             instruction: "Do it well",
             timeout: null,
             weight: null,
+            sessionContinuity: false,
           },
         ],
       });

@@ -131,6 +131,7 @@ describe("CodexClient", () => {
       "--ask-for-approval",
       "never",
       "--skip-git-repo-check",
+      "--ephemeral",
       "Reply with exactly: OK",
     ]);
   });
@@ -169,6 +170,7 @@ describe("CodexClient", () => {
       "--ask-for-approval",
       "never",
       "--skip-git-repo-check",
+      "--json",
     ]);
     expect(args[args.length - 1]).toContain("Task documentation file:");
 
@@ -390,4 +392,115 @@ describe("CodexClient", () => {
       "Codex CLI 'codex' not found in PATH",
     );
   });
+  it("should extract the thread id and token usage from the JSONL stream", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    const jsonl = [
+      JSON.stringify({ type: "thread.started", thread_id: "thread-reported" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: "Done" },
+      }),
+      JSON.stringify({
+        type: "turn.completed",
+        usage: {
+          input_tokens: 100,
+          cached_input_tokens: 20,
+          output_tokens: 30,
+        },
+      }),
+    ].join("\n");
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) => {
+        const lastIndex = args.indexOf("--output-last-message");
+        fse.writeFileSync(args[lastIndex + 1] as string, "Done\n");
+        callback(null, jsonl, "");
+      },
+    );
+
+    const summary = await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "codex-spec", "task-1-Agent.md"),
+      { sessionContinuity: true, sessionStateFile: stateFile },
+    );
+
+    expect(summary).toBe("Done\n\n---\nModel: auto · Duration: 0s");
+    const { args } = promptCall();
+    expect(args).not.toContain("resume");
+    expect(args).not.toContain("fork");
+    expect(args).not.toContain("--session-id");
+    expect(await fse.readJson(stateFile)).toEqual({
+      codex: "thread-reported",
+    });
+    expect(
+      mockLogger.info.mock.calls.some(
+        (call) =>
+          String(call[0]).includes("Codex session metrics (task)") &&
+          String(call[0]).includes("context_tokens=100") &&
+          String(call[0]).includes("turns=1") &&
+          String(call[0]).includes("session_id=thread-reported"),
+      ),
+    ).toBe(true);
+  });
+
+  it("should resume and fork sessions via codex exec resume/fork", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    await fse.outputJson(stateFile, { codex: "thread-persisted" });
+    const respond = (threadId: string) =>
+      mockExecFile.mockImplementation(
+        (
+          _command: string,
+          args: string[],
+          _options: unknown,
+          callback: (error: Error | null, stdout: string, stderr: string) => void,
+        ) => {
+          const lastIndex = args.indexOf("--output-last-message");
+          fse.writeFileSync(args[lastIndex + 1] as string, "Done\n");
+          callback(
+            null,
+            JSON.stringify({ type: "thread.started", thread_id: threadId }),
+            "",
+          );
+        },
+      );
+    respond("thread-persisted");
+
+    await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "codex-spec", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+      },
+    );
+    let { args } = promptCall();
+    expect(args.slice(0, 3)).toEqual(["exec", "resume", "thread-persisted"]);
+    expect(args).toContain("--json");
+    expect(args).toContain("--output-last-message");
+    expect(await fse.readJson(stateFile)).toEqual({
+      codex: "thread-persisted",
+    });
+
+    mockExecFile.mockClear();
+    respond("thread-forked");
+    await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "codex-spec", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      },
+    );
+    ({ args } = promptCall());
+    expect(args.slice(0, 3)).toEqual(["exec", "fork", "thread-persisted"]);
+    expect(await fse.readJson(stateFile)).toEqual({ codex: "thread-forked" });
+  });
+
 });

@@ -3,10 +3,15 @@ import * as path from "path";
 import { writeJsonAtomic } from "../AtomicFile";
 import { Config } from "../Config";
 import {
+  CliUsageMetrics,
   extractEnvelopeNumber,
   extractEnvelopeString,
+  extractNumberField,
+  extractObjectField,
+  extractUsageFromObject,
+  parseJsonEnvelope,
 } from "./CliOutput";
-import { BaseCliAgent } from "./BaseCliAgent";
+import { BaseCliAgent, LEAN_HELPER_SYSTEM_PROMPT } from "./BaseCliAgent";
 
 // The credits consumed by the last run are persisted so each task can
 // report the spend of the previous execution.
@@ -43,13 +48,38 @@ export class QoderClient extends BaseCliAgent {
   }
 
   protected buildAuthCheckArgs(probePrompt: string): string[] {
-    const args = ["-p", probePrompt];
     const defaultModel = this.defaultModel();
-    if (defaultModel.length > 0) {
-      args.push("--model", defaultModel);
+    return this.buildLeanArgs(
+      probePrompt,
+      defaultModel.length > 0 ? defaultModel : null,
+    );
+  }
+
+  // Lean helper invocation: no coding-agent system prompt, no built-in
+  // tools, no external MCP servers and no persisted session.
+  private buildLeanArgs(prompt: string, model: string | null): string[] {
+    const args = ["-p", prompt];
+    if (model !== null) {
+      args.push("--model", model);
     }
-    args.push("--output-format", "json");
+    args.push(
+      "--output-format",
+      "json",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--system-prompt",
+      LEAN_HELPER_SYSTEM_PROMPT,
+    );
     return args;
+  }
+
+  protected buildStandalonePromptArgs(
+    prompt: string,
+    model: string | null,
+  ): string[] {
+    return this.buildLeanArgs(prompt, model);
   }
 
   protected buildPromptArgs(prompt: string, model: string | null): string[] {
@@ -64,6 +94,41 @@ export class QoderClient extends BaseCliAgent {
       "bypass_permissions",
     );
     return args;
+  }
+
+  protected buildSessionArgs(
+    mode: "new" | "resume" | "fork",
+    id: string,
+  ): string[] | null {
+    if (mode === "new") return ["--session-id", id];
+    if (mode === "resume") return ["--resume", id];
+    return ["--resume", id, "--fork-session"];
+  }
+
+  protected extractSessionId(stdout: string): string | null {
+    return extractEnvelopeString(stdout, ["session_id", "sessionId"]);
+  }
+
+  protected async extractSessionUsage(
+    result: { stdout: string; stderr: string },
+  ): Promise<CliUsageMetrics> {
+    try {
+      const envelope = parseJsonEnvelope(result.stdout);
+      if (envelope === null) return {};
+      const metrics = extractUsageFromObject(
+        extractObjectField(envelope, ["usage"]),
+      );
+      const credits = extractNumberField(envelope, [
+        "total_credits",
+        "totalCredits",
+      ]);
+      if (credits !== undefined) metrics.credits = credits;
+      const turns = extractNumberField(envelope, ["num_turns", "numTurns"]);
+      if (turns !== undefined) metrics.turns = turns;
+      return metrics;
+    } catch {
+      return {};
+    }
   }
 
   protected async parseReply(

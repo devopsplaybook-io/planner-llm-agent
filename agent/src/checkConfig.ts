@@ -36,6 +36,7 @@ function describeAction(action: {
   timeout: number | null;
   weight: number | null;
   priority?: string;
+  sessionContinuity: boolean;
 }): string[] {
   const project =
     action.project.length > 0 ? `'${action.project}'` : "(any project)";
@@ -54,6 +55,7 @@ function describeAction(action: {
     `timeout: ${action.timeout !== null ? `${action.timeout}s` : "(default)"}`,
     `weight: ${action.weight !== null ? String(action.weight) : "auto"}`,
     `priority: ${action.priority ?? "(task)"}`,
+    `session_continuity: ${action.sessionContinuity ? "enabled" : "off"}`,
     `status_error: ${action.statusError ?? "(default)"}`,
     `status_in_progress: ${action.statusInProgress ?? "(none)"}`,
     `status_abort: ${action.statusAbort ?? "(none)"}`,

@@ -107,6 +107,12 @@ describe("ClaudeCodeClient", () => {
       "Reply with exactly: OK",
       "--output-format",
       "json",
+      "--safe-mode",
+      "--tools",
+      "",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
+      "--no-session-persistence",
     ]);
     expect(options).toMatchObject({ detached: true });
   });
@@ -136,6 +142,12 @@ describe("ClaudeCodeClient", () => {
       "claude-sonnet-4-5",
       "--output-format",
       "json",
+      "--safe-mode",
+      "--tools",
+      "",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
+      "--no-session-persistence",
     ]);
   });
 
@@ -325,9 +337,130 @@ describe("ClaudeCodeClient", () => {
       "Write a note about the agent",
       "--output-format",
       "json",
-      "--permission-mode",
-      "bypassPermissions",
+      "--safe-mode",
+      "--tools",
+      "",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
+      "--no-session-persistence",
     ]);
     expect(options).toMatchObject({ detached: true });
   });
+  it("should report session args and usage metrics without changing the footer", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) =>
+        callback(
+          null,
+          JSON.stringify({
+            result: "Done",
+            session_id: "claude-session",
+            total_cost_usd: 0.42,
+            num_turns: 3,
+            usage: {
+              input_tokens: 100,
+              output_tokens: 50,
+              cache_read_input_tokens: 25,
+              cache_creation_input_tokens: 10,
+            },
+          }),
+          "",
+        ),
+    );
+
+    const summary = await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "claude-code-spec", "task-1-Agent.md"),
+      { sessionContinuity: true, sessionStateFile: stateFile },
+    );
+
+    expect(summary).toBe(
+      "Done\n\n---\nModel: auto · Claude cost: $0.42 · Duration: 0s",
+    );
+    const args = promptArgs();
+    const idIndex = args.indexOf("--session-id");
+    expect(idIndex).toBeGreaterThan(0);
+    expect(args[idIndex + 1]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(await fse.readJson(stateFile)).toEqual({
+      "claude-code": "claude-session",
+    });
+    expect(
+      mockLogger.info.mock.calls.some(
+        (call) =>
+          String(call[0]).includes("Claude Code session metrics (task)") &&
+          String(call[0]).includes("cost_usd=0.42") &&
+          String(call[0]).includes("context_tokens=135") &&
+          String(call[0]).includes("turns=3") &&
+          String(call[0]).includes("session_id=claude-session"),
+      ),
+    ).toBe(true);
+  });
+
+  it("should resume and fork the persisted session id", async () => {
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    await fse.outputJson(stateFile, { "claude-code": "persisted-id" });
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) => callback(null, JSON.stringify({ result: "Done" }), ""),
+    );
+
+    await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "claude-code-spec", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+      },
+    );
+    let args = promptArgs();
+    expect(args).toContain("--resume");
+    expect(args[args.indexOf("--resume") + 1]).toBe("persisted-id");
+    expect(args).not.toContain("--session-id");
+    expect(args).not.toContain("--fork-session");
+
+    mockExecFile.mockClear();
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) =>
+        callback(
+          null,
+          JSON.stringify({ result: "Done", session_id: "forked-id" }),
+          "",
+        ),
+    );
+    await client.performTask(
+      task(),
+      path.join(os.tmpdir(), "claude-code-spec", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      },
+    );
+    args = promptArgs();
+    expect(args).toContain("--resume");
+    expect(args[args.indexOf("--resume") + 1]).toBe("persisted-id");
+    expect(args).toContain("--fork-session");
+    expect(await fse.readJson(stateFile)).toEqual({
+      "claude-code": "forked-id",
+    });
+  });
+
 });

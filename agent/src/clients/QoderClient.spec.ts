@@ -163,6 +163,12 @@ describe("QoderClient", () => {
       "Reply with exactly: OK",
       "--output-format",
       "json",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
     ]);
     expect(options).toMatchObject({ detached: true });
   });
@@ -228,6 +234,12 @@ describe("QoderClient", () => {
       "claude-sonnet-4-5",
       "--output-format",
       "json",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
     ]);
   });
 
@@ -1481,8 +1493,12 @@ describe("QoderClient", () => {
       "Write a note about the agent",
       "--output-format",
       "json",
-      "--permission-mode",
-      "bypass_permissions",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
     ]);
     expect(options).toMatchObject({ detached: true });
   });
@@ -1521,8 +1537,12 @@ describe("QoderClient", () => {
       "claude-sonnet-4-5",
       "--output-format",
       "json",
-      "--permission-mode",
-      "bypass_permissions",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--system-prompt",
+      "You are a concise assistant. Answer the user's request directly without using tools.",
     ]);
   });
 
@@ -1607,4 +1627,142 @@ describe("QoderClient", () => {
       "Qoder CLI 'qoder' not found in PATH",
     );
   });
+  it("should start a new session with an explicit id and persist the reported session id", async () => {
+    const client = new QoderClient(config);
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    const sessionTask = () => ({
+      id: "task-1",
+      projectId: "project-1",
+      title: "Implement feature",
+      status: "To Do",
+      priority: "medium",
+      description: "Add a feature",
+      dateUpdated: "",
+      comments: [],
+      attachments: [],
+    });
+
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) =>
+        callback(
+          null,
+          JSON.stringify({
+            result: "Done",
+            session_id: "reported-session",
+            total_credits: 3,
+            num_turns: 2,
+            usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 5 },
+          }),
+          "",
+        ),
+    );
+
+    await client.performTask(
+      sessionTask(),
+      path.join(config.DATA_DIR, "tasks", "task-1-Agent.md"),
+      { sessionContinuity: true, sessionStateFile: stateFile },
+    );
+
+    const args = promptArgs();
+    const idIndex = args.indexOf("--session-id");
+    expect(idIndex).toBeGreaterThan(0);
+    expect(args[idIndex + 1]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(args).not.toContain("--resume");
+    expect(args).not.toContain("--fork-session");
+    expect(await fse.readJson(stateFile)).toEqual({ qoder: "reported-session" });
+    expect(
+      mockLogger.info.mock.calls.some(
+        (call) =>
+          String(call[0]).includes("Qoder session metrics (task)") &&
+          String(call[0]).includes("credits=3.00") &&
+          String(call[0]).includes("context_tokens=15") &&
+          String(call[0]).includes("turns=2") &&
+          String(call[0]).includes("session_id=reported-session"),
+      ),
+    ).toBe(true);
+  });
+
+  it("should resume and fork the persisted session id", async () => {
+    const client = new QoderClient(config);
+    const stateFile = path.join(config.DATA_DIR, "sessions", "task-1.json");
+    const sessionTask = () => ({
+      id: "task-1",
+      projectId: "project-1",
+      title: "Implement feature",
+      status: "To Do",
+      priority: "medium",
+      description: "Add a feature",
+      dateUpdated: "",
+      comments: [],
+      attachments: [],
+    });
+
+    await fse.outputJson(stateFile, { qoder: "persisted-id" });
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) =>
+        callback(
+          null,
+          JSON.stringify({ result: "Done", session_id: "persisted-id" }),
+          "",
+        ),
+    );
+
+    await client.performTask(
+      sessionTask(),
+      path.join(config.DATA_DIR, "tasks", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+      },
+    );
+    let args = promptArgs();
+    expect(args).toContain("--resume");
+    expect(args[args.indexOf("--resume") + 1]).toBe("persisted-id");
+    expect(args).not.toContain("--session-id");
+    expect(args).not.toContain("--fork-session");
+
+    mockExecFile.mockClear();
+    mockExecFile.mockImplementation(
+      (
+        _command: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) =>
+        callback(
+          null,
+          JSON.stringify({ result: "Done", session_id: "forked-id" }),
+          "",
+        ),
+    );
+    await client.performTask(
+      sessionTask(),
+      path.join(config.DATA_DIR, "tasks", "task-1-Agent.md"),
+      {
+        sessionContinuity: true,
+        sessionStateFile: stateFile,
+        resumeSession: true,
+        forkSession: true,
+      },
+    );
+    args = promptArgs();
+    expect(args).toContain("--resume");
+    expect(args[args.indexOf("--resume") + 1]).toBe("persisted-id");
+    expect(args).toContain("--fork-session");
+    expect(await fse.readJson(stateFile)).toEqual({ qoder: "forked-id" });
+  });
+
 });
