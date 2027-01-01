@@ -302,4 +302,34 @@ describe("FinalizationStore", () => {
     expect(store.get(TASK_1)?.runStartedAt).toBe(500);
     expect(store.get(TASK_1)?.statusEnd).toBeNull();
   });
+
+  it("loads an old-shape record with a long summary and marks it resumed", async () => {
+    await fse.ensureDir(dataDir);
+    const longSummary = "Paragraph text.\n\n".repeat(3_000);
+    // Exactly the legacy persisted shape: no part or split fields exist.
+    await fse.writeFile(
+      path.join(dataDir, `${TASK_1}.json`),
+      JSON.stringify({
+        taskId: TASK_1,
+        title: "Legacy long summary",
+        contentVersion: "v1",
+        summary: longSummary,
+        statusEnd: "Done",
+        statusAbort: null,
+        commentPosted: false,
+        attempts: 0,
+        nextRetryAt: 1,
+        createdAt: 500,
+        runStartedAt: 400,
+      }),
+    );
+
+    const store = new FinalizationStore({ dir: dataDir });
+    expect(await store.load()).toEqual({ loaded: 1, skipped: [] });
+    const record = store.get(TASK_1)!;
+    expect(record.resumed).toBe(true);
+    expect(record.summary).toBe(longSummary);
+    expect(record.commentPosted).toBe(false);
+    expect(store.dueTaskIds()).toEqual([TASK_1]);
+  });
 });

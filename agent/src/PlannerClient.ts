@@ -4,8 +4,16 @@ import * as fse from "fs-extra";
 import { open, type FileHandle } from "fs/promises";
 import * as path from "path";
 import { withFileWriteLock } from "./AtomicFile";
+import {
+  MAX_COMMENT_LENGTH,
+  isPlannerValidationError,
+  splitCommentIntoParts,
+  truncateCommentToLimit,
+} from "./CommentSplitter";
 import { Config, DEFAULT_PLANNER_REFERENCE_TTL_SECONDS, MAX_DELAY_SECONDS } from "./Config";
-import { OTelTracer } from "./OTelContext";
+import { OTelLogger, OTelTracer } from "./OTelContext";
+
+const logger = OTelLogger().createModuleLogger("planner-client");
 
 const REQUEST_TIMEOUT_MS = 30000;
 
@@ -77,6 +85,21 @@ export class AttachmentTooLargeError extends Error {
     this.limit = limit;
     this.size = size;
   }
+}
+
+// Extracts the comment length limit from a Planner validation error body
+// ("Invalid: text (must be at most 10000 characters)"), when present.
+function commentLengthLimitFromError(error: unknown): number | null {
+  const body = (error as { body?: unknown }).body;
+  if (typeof body !== "string") {
+    return null;
+  }
+  const match = /at most (\d+) characters/i.exec(body);
+  if (match === null) {
+    return null;
+  }
+  const limit = Number(match[1]);
+  return Number.isFinite(limit) && limit > 0 ? limit : null;
 }
 
 export interface PlannerUser {
@@ -395,22 +418,60 @@ export class PlannerClient {
     }
   }
 
+  // Posts a task comment. A comment longer than the safe split threshold is
+  // posted as ordered parts (see CommentSplitter); a short comment stays a
+  // single POST with the unchanged body. A validation 400 on a part triggers
+  // one last-resort truncation retry (to the limit Planner reports in the
+  // error body, or MAX_COMMENT_LENGTH when none is reported), logged clearly
+  // when Planner still rejects the payload.
   public async addTaskComment(taskId: string, text: string): Promise<void> {
     const span = OTelTracer().startSpan("planner-client.add-task-comment");
     try {
-      await this.request(
-        `/api/tasks/${encodeURIComponent(taskId)}/comments`,
-        "POST",
-        span,
-        {
-          text: text,
-        },
-      );
+      for (const part of splitCommentIntoParts(text)) {
+        await this.postTaskCommentPart(taskId, part, span);
+      }
     } catch (error) {
       span.recordException(error as Error);
       throw error;
     } finally {
       span.end();
+    }
+  }
+
+  private async postTaskCommentPart(
+    taskId: string,
+    text: string,
+    span: PlannerSpan,
+  ): Promise<void> {
+    const path = `/api/tasks/${encodeURIComponent(taskId)}/comments`;
+    try {
+      await this.request(path, "POST", span, { text: text });
+      return;
+    } catch (error) {
+      if (!isPlannerValidationError(error)) {
+        throw error;
+      }
+      const limit = commentLengthLimitFromError(error) ?? MAX_COMMENT_LENGTH;
+      const truncated = truncateCommentToLimit(text, limit);
+      if (truncated === text) {
+        logger.error(
+          `Planner rejected a comment of ${text.length} characters for task '${taskId}' with a validation error (HTTP 400): ${(error as Error).message}`,
+        );
+        throw error;
+      }
+      logger.warn(
+        `Planner rejected a comment of ${text.length} characters for task '${taskId}' (HTTP 400); retrying once with a truncated comment of ${truncated.length} characters`,
+      );
+      try {
+        await this.request(path, "POST", span, { text: truncated });
+      } catch (retryError) {
+        if (isPlannerValidationError(retryError)) {
+          logger.error(
+            `Planner still rejected the truncated comment for task '${taskId}' (HTTP 400): ${(retryError as Error).message}`,
+          );
+        }
+        throw retryError;
+      }
     }
   }
 

@@ -13,9 +13,11 @@ import {
   isCanonicalTaskId,
   lastCommentOf,
   mergeLabels,
+  missingSummaryParts,
   normalizeLabelValue,
   parseProcessedCommentsMarker,
 } from "./Agent";
+import { splitCommentIntoParts } from "./CommentSplitter";
 import { AgentActionsConfig } from "./AgentActions";
 import { Config } from "./Config";
 import { FinalizationStore } from "./FinalizationStore";
@@ -7872,6 +7874,114 @@ describe("Agent", () => {
           ),
         ).toBe(true);
       });
+
+      it("missingSummaryParts should report the parts not yet posted", () => {
+        const longSummary = Array.from(
+          { length: 280 },
+          (_, index) => `Paragraph ${index}: ${"word ".repeat(60)}\n\n`,
+        ).join("");
+        const parts = splitCommentIntoParts(longSummary);
+        expect(parts.length).toBeGreaterThan(1);
+        const timestamp = "2026-10-19T12:00:00.000Z";
+        const since = Date.parse("2026-10-19T11:59:00.000Z");
+        const comment = (text: string, userId = AGENT, dateCreated = timestamp) => ({
+          id: "c",
+          userId,
+          text,
+          dateCreated,
+        });
+
+        // No part posted yet: every part is missing, in order.
+        expect(missingSummaryParts([], longSummary, AGENT, since)).toEqual(parts);
+        // All parts posted: nothing missing (and the matching helper agrees).
+        expect(
+          missingSummaryParts(
+            parts.map((part) => comment(part)),
+            longSummary,
+            AGENT,
+            since,
+          ),
+        ).toEqual([]);
+        expect(
+          hasMatchingSummaryComment(
+            parts.map((part) => comment(part)),
+            longSummary,
+            AGENT,
+            since,
+          ),
+        ).toBe(true);
+        // A subset posted: only the missing parts are returned.
+        expect(
+          missingSummaryParts([comment(parts[0])], longSummary, AGENT, since),
+        ).toEqual(parts.slice(1));
+        // Parts from another author or older than the run start do not count.
+        expect(
+          missingSummaryParts(
+            [
+              comment(parts[0], USER),
+              comment(parts[0], AGENT, "2026-10-19T11:00:00.000Z"),
+            ],
+            longSummary,
+            AGENT,
+            since,
+          ),
+        ).toEqual(parts);
+        // A single-part legacy summary keeps the exact-match behavior.
+        expect(missingSummaryParts([comment("All done")], "All done", AGENT, since)).toEqual([]);
+        expect(missingSummaryParts([], "All done", AGENT, since)).toEqual([
+          "All done",
+        ]);
+      });
+
+      it("commentsPickupPending should keep the multi-part summary watermark on the last part", () => {
+        const longSummary = Array.from(
+          { length: 280 },
+          (_, index) => `Paragraph ${index}: ${"word ".repeat(60)}\n\n`,
+        ).join("");
+        const summary = appendProcessedCommentsMarker(longSummary, "c-user");
+        const parts = splitCommentIntoParts(summary);
+        expect(parts.length).toBeGreaterThan(1);
+        const human = {
+          id: "c-user",
+          userId: USER,
+          text: "Question",
+          dateCreated: "2026-10-19T12:00:00.000Z",
+        };
+        const taskComments = [
+          human,
+          ...parts.map((part, index) => ({
+            id: `c-agent-${index}`,
+            userId: AGENT,
+            text: part,
+            dateCreated: `2026-10-19T12:0${index}:00.000Z`,
+          })),
+        ];
+        const task = buildTask(
+          taskComments.map((entry) => ({
+            id: entry.id,
+            userId: entry.userId,
+            text: entry.text,
+            dateCreated: entry.dateCreated,
+          })),
+        );
+        expect(commentsPickupPending(task, AGENT)).toBe(false);
+        // A human comment newer than the last part re-triggers the task.
+        const newerTask = buildTask([
+          ...taskComments.map((entry) => ({
+            id: entry.id,
+            userId: entry.userId,
+            text: entry.text,
+            dateCreated: entry.dateCreated,
+          })),
+          {
+            id: "c-new",
+            userId: USER,
+            text: "Follow-up",
+            dateCreated: "2026-10-19T15:00:00.000Z",
+          },
+        ]);
+        expect(commentsPickupPending(newerTask, AGENT)).toBe(true);
+      });
     });
 
     describe("label helpers", () => {
@@ -7898,6 +8008,424 @@ describe("Agent", () => {
         ).toEqual(["urgent", "agent:running"]);
         expect(mergeLabels([], [])).toEqual([]);
       });
+    });
+  });
+
+  describe("long comment summaries and finalization validation errors", () => {
+    const longSummary = (chars = 120_000): string => {
+      const paragraphs: string[] = [];
+      let length = 0;
+      let index = 0;
+      while (length < chars) {
+        const paragraph = `Paragraph ${index}: ${"lorem ipsum dolor sit amet ".repeat(8)}\n\n`;
+        paragraphs.push(paragraph);
+        length += paragraph.length;
+        index++;
+      }
+      return paragraphs.join("").slice(0, chars).trimEnd();
+    };
+
+    it("should post a long summary as ordered parts and move the task to its end status", async () => {
+      config.TASK_POLLING_INTERVAL = 0.05;
+      mockPlannerTasks([
+        {
+          id: TASK_1,
+          title: "Implement feature",
+          status: "To Do",
+          description: "Add a feature",
+          comments: [],
+          attachments: [],
+        },
+      ]);
+      const summary = longSummary(120_000);
+      mockQoder.performTask.mockResolvedValue(summary);
+      const store = new FinalizationStore({ retryBaseMs: 10 });
+      const agent = createAgent(WILDCARD_ACTIONS, store);
+      agent.start();
+      await waitFor(
+        () =>
+          !store.has(TASK_1) &&
+          mockPlanner.updateTaskStatus.mock.calls.some(
+            (call) => call[0] === TASK_1 && call[1] === "Done",
+          ),
+        5000,
+      );
+
+      const posted = mockPlanner.addTaskComment.mock.calls.map(
+        (call) => call[1] as string,
+      );
+      const expected = splitCommentIntoParts(summary);
+      expect(expected.length).toBeGreaterThan(1);
+      expect(posted).toEqual(expected);
+      for (const part of posted) {
+        expect(part.length).toBeLessThanOrEqual(50_000);
+      }
+      expect(
+        posted.map((part) => part.replace(/^\(part \d+\/\d+\)\n\n/, "")).join(""),
+      ).toBe(summary);
+      expect(mockQoder.performTask).toHaveBeenCalledTimes(1);
+      agent.stop();
+    });
+
+    it("should detect the parts already posted on retry and send only the missing ones", async () => {
+      config.TASK_POLLING_INTERVAL = 0.05;
+      const task = {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [] as unknown[],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      const summary = longSummary(120_000);
+      const expected = splitCommentIntoParts(summary);
+      mockQoder.performTask.mockResolvedValue(summary);
+      const store = new FinalizationStore({ retryBaseMs: 10 });
+      const succeeded: string[] = [];
+      let failedOnce = false;
+      let commentPostedWhenFailed: boolean | undefined;
+      mockPlanner.addTaskComment.mockImplementation(
+        async (_id: string, text: string) => {
+          if (!text.startsWith("(part ") || !expected.includes(text)) {
+            return;
+          }
+          if (!failedOnce && text === expected[1]) {
+            failedOnce = true;
+            commentPostedWhenFailed = store.get(TASK_1)?.commentPosted;
+            throw new Error("Planner is down");
+          }
+          succeeded.push(text);
+          task.comments = [
+            ...task.comments,
+            {
+              id: `c-summary-${succeeded.length}`,
+              userId: "user-1",
+              userName: "Test User",
+              text,
+              dateCreated: new Date().toISOString(),
+            },
+          ];
+        },
+      );
+
+      const agent = createAgent(WILDCARD_ACTIONS, store);
+      agent.start();
+      await waitFor(
+        () =>
+          !store.has(TASK_1) &&
+          mockPlanner.updateTaskStatus.mock.calls.some(
+            (call) => call[0] === TASK_1 && call[1] === "Done",
+          ),
+        5000,
+      );
+
+      // `commentPosted` is only set once every part was delivered.
+      expect(commentPostedWhenFailed).toBe(false);
+      expect(succeeded).toEqual(expected);
+      // Part 1 was never posted twice; part 2 was retried after the failure.
+      const callsFor = (text: string) =>
+        mockPlanner.addTaskComment.mock.calls.filter(
+          (call) => call[1] === text,
+        );
+      expect(callsFor(expected[0])).toHaveLength(1);
+      expect(callsFor(expected[1])).toHaveLength(2);
+      expect(mockQoder.performTask).toHaveBeenCalledTimes(1);
+      agent.stop();
+    });
+
+    it("should post only the missing parts after a restart between parts", async () => {
+      config.TASK_POLLING_INTERVAL = 0.05;
+      const finalizationDir = path.join(dataDir, "finalization");
+      const summary = longSummary(120_000);
+      const expected = splitCommentIntoParts(summary);
+      const task = {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [
+          {
+            id: "c-part-1",
+            userId: "user-1",
+            userName: "Test User",
+            text: expected[0],
+            dateCreated: new Date().toISOString(),
+          },
+        ],
+        attachments: [],
+      };
+      mockPlannerTasks([task]);
+      mockQoder.performTask.mockResolvedValue("Should not run");
+
+      // Old on-disk shape: a single plain summary string, no part metadata.
+      const crashed = new FinalizationStore({ dir: finalizationDir });
+      await crashed.record(TASK_1, {
+        title: "Implement feature",
+        contentVersion: "v1",
+        summary,
+        statusEnd: "Done",
+        runStartedAt: Date.now() - 600_000,
+      });
+      const store = new FinalizationStore({ dir: finalizationDir });
+      expect(await store.load()).toEqual({ loaded: 1, skipped: [] });
+
+      const agent = createAgent(WILDCARD_ACTIONS, store);
+      agent.start();
+      await waitFor(
+        () =>
+          !store.has(TASK_1) &&
+          mockPlanner.updateTaskStatus.mock.calls.some(
+            (call) => call[0] === TASK_1 && call[1] === "Done",
+          ),
+        5000,
+      );
+
+      const posted = mockPlanner.addTaskComment.mock.calls.map(
+        (call) => call[1] as string,
+      );
+      expect(posted).toEqual(expected.slice(1));
+      expect(mockQoder.performTask).not.toHaveBeenCalled();
+      agent.stop();
+    });
+
+    it("should post all parts of an old-shape pending record with no prior comments", async () => {
+      config.TASK_POLLING_INTERVAL = 0.05;
+      const finalizationDir = path.join(dataDir, "finalization");
+      const summary = longSummary(120_000);
+      const expected = splitCommentIntoParts(summary);
+      const task = {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [] as unknown[],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      mockQoder.performTask.mockResolvedValue("Should not run");
+      const crashed = new FinalizationStore({ dir: finalizationDir });
+      await crashed.record(TASK_1, {
+        title: "Implement feature",
+        contentVersion: "v1",
+        summary,
+        statusEnd: "Done",
+        runStartedAt: Date.now() - 600_000,
+      });
+      const store = new FinalizationStore({ dir: finalizationDir });
+      await store.load();
+
+      const agent = createAgent(WILDCARD_ACTIONS, store);
+      agent.start();
+      await waitFor(
+        () =>
+          !store.has(TASK_1) &&
+          mockPlanner.updateTaskStatus.mock.calls.some(
+            (call) => call[0] === TASK_1 && call[1] === "Done",
+          ),
+        5000,
+      );
+
+      expect(
+        mockPlanner.addTaskComment.mock.calls.map((call) => call[1]),
+      ).toEqual(expected);
+      expect(mockQoder.performTask).not.toHaveBeenCalled();
+      agent.stop();
+    });
+
+    it("should keep the comments-mode watermark on the last part only", async () => {
+      const task = {
+        id: TASK_1,
+        title: "Discuss the plan",
+        status: "Plan",
+        description: "Design the conversational flow",
+        comments: [] as unknown[],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      const summary = longSummary(120_000);
+      mockQoder.performTask.mockResolvedValue(summary);
+      const marker = "<!-- agent:processed-comments=none -->";
+      const expected = splitCommentIntoParts(`${summary}\n\n${marker}`);
+
+      const agent = createAgent(commentsActions());
+      agent.start();
+      await waitFor(
+        () =>
+          mockPlanner.addTaskComment.mock.calls.filter((call) =>
+            String(call[1]).startsWith("(part "),
+          ).length === expected.length,
+      );
+
+      const posted = mockPlanner.addTaskComment.mock.calls
+        .map((call) => call[1] as string)
+        .filter((text) => text.startsWith("(part "));
+      expect(posted.length).toBeGreaterThan(1);
+      for (const part of posted.slice(0, -1)) {
+        expect(part).not.toContain("agent:processed-comments=");
+      }
+      expect(posted[posted.length - 1].endsWith(marker)).toBe(true);
+      expect(mockPlanner.updateTaskStatus).not.toHaveBeenCalled();
+      agent.stop();
+    });
+
+    it("should log and still finalize when Planner permanently rejects the summary comment (HTTP 400)", async () => {
+      config.TASK_POLLING_INTERVAL = 0.05;
+      mockPlannerTasks([
+        {
+          id: TASK_1,
+          title: "Implement feature",
+          status: "To Do",
+          description: "Add a feature",
+          comments: [],
+          attachments: [],
+        },
+      ]);
+      mockQoder.performTask.mockResolvedValue(longSummary(120_000));
+      mockPlanner.addTaskComment.mockRejectedValue(
+        new PlannerRequestError(
+          "Planner request failed with status 400: Invalid: text (must be at most 50000 characters)",
+          400,
+        ),
+      );
+      const store = new FinalizationStore({ retryBaseMs: 10 });
+      const agent = createAgent(WILDCARD_ACTIONS, store);
+      agent.start();
+      await waitFor(
+        () =>
+          !store.has(TASK_1) &&
+          mockPlanner.updateTaskStatus.mock.calls.some(
+            (call) => call[0] === TASK_1 && call[1] === "Done",
+          ),
+        5000,
+      );
+
+      // The rejected first part is not retried in a loop; the end status is
+      // still applied and the pending record is dropped.
+      expect(mockPlanner.addTaskComment).toHaveBeenCalledTimes(1);
+      expect(mockQoder.performTask).toHaveBeenCalledTimes(1);
+      expect(consoleLines().join("\n")).toContain(
+        "permanently rejected by Planner (HTTP 400)",
+      );
+      agent.stop();
+    });
+
+    it("should drop a pending finalization that Planner rejects with HTTP 400 on retry", async () => {
+      config.TASK_POLLING_INTERVAL = 0.05;
+      const finalizationDir = path.join(dataDir, "finalization");
+      const task = {
+        id: TASK_1,
+        title: "Implement feature",
+        // Not in the action start status: the task must not be re-picked
+        // once the pending record is dropped.
+        status: "Doing",
+        description: "Add a feature",
+        comments: [] as unknown[],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      mockQoder.performTask.mockResolvedValue("Should not run");
+      const crashed = new FinalizationStore({ dir: finalizationDir });
+      await crashed.record(TASK_1, {
+        title: "Implement feature",
+        contentVersion: "v1",
+        summary: "All done",
+        statusEnd: "Done",
+        runStartedAt: Date.now() - 60_000,
+      });
+      mockPlanner.updateTaskStatus.mockRejectedValue(
+        new PlannerRequestError(
+          "Planner request failed with status 400: Invalid",
+          400,
+        ),
+      );
+      const store = new FinalizationStore({ dir: finalizationDir });
+      await store.load();
+
+      const agent = createAgent(WILDCARD_ACTIONS, store);
+      agent.start();
+      await waitFor(() => !store.has(TASK_1), 5000);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      // Dropped after the first rejection instead of being retried forever.
+      expect(mockPlanner.updateTaskStatus).toHaveBeenCalledTimes(1);
+      expect(consoleLines().join("\n")).toContain(
+        "permanently rejected by Planner (HTTP 400)",
+      );
+      expect(mockQoder.performTask).not.toHaveBeenCalled();
+      agent.stop();
+    });
+
+    it("should drop the pending record when the finalization status update is rejected with HTTP 400", async () => {
+      config.TASK_POLLING_INTERVAL = 0.05;
+      const task = {
+        id: TASK_1,
+        title: "Implement feature",
+        status: "To Do",
+        description: "Add a feature",
+        comments: [] as unknown[],
+        attachments: [] as unknown[],
+      };
+      mockPlannerTasks([task]);
+      mockQoder.performTask.mockResolvedValue("All done");
+      mockPlanner.updateTaskStatus.mockImplementation(async () => {
+        // Move the mock task out of the start status so a later poll does
+        // not pick it again and blur the assertion.
+        task.status = "Done";
+        throw new PlannerRequestError(
+          "Planner request failed with status 400: Invalid: status",
+          400,
+        );
+      });
+      const store = new FinalizationStore({ retryBaseMs: 10 });
+      const agent = createAgent(WILDCARD_ACTIONS, store);
+      agent.start();
+      await waitFor(() => !store.has(TASK_1), 5000);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(mockPlanner.updateTaskStatus).toHaveBeenCalledTimes(1);
+      expect(mockPlanner.addTaskComment).toHaveBeenCalledWith(TASK_1, "All done");
+      expect(consoleLines().join("\n")).toContain(
+        "permanently rejected the finalization (HTTP 400)",
+      );
+      expect(mockQoder.performTask).toHaveBeenCalledTimes(1);
+      agent.stop();
+    });
+
+    it("should post a failure comment with a long salvaged summary as one comment within limits", async () => {
+      mockPlannerTasks([
+        {
+          id: TASK_1,
+          title: "Implement feature",
+          status: "To Do",
+          description: "Add a feature",
+          comments: [],
+          attachments: [],
+        },
+      ]);
+      const partial = `## Partial progress\n${"progress line\n".repeat(3_000)}`;
+      fse.outputFileSync(
+        path.join(dataDir, "tasks", `${TASK_1}-Agent-Summary.md`),
+        partial,
+      );
+      mockQoder.performTask.mockRejectedValue(new Error("Qoder failed"));
+
+      const agent = createAgent();
+      agent.start();
+      await waitFor(
+        () =>
+          mockPlanner.updateTaskStatus.mock.calls.some(
+            (call) => call[0] === TASK_1,
+          ),
+      );
+
+      const failureComments = mockPlanner.addTaskComment.mock.calls
+        .map((call) => call[1] as string)
+        .filter((text) => text.includes("Task processing failed:"));
+      expect(failureComments).toHaveLength(1);
+      expect(failureComments[0].length).toBeLessThanOrEqual(50_000);
+      expect(failureComments[0]).toContain("progress line");
+      agent.stop();
     });
   });
 });

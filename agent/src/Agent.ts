@@ -7,6 +7,14 @@ import {
 } from "./AgentActions";
 import { Config, DEFAULT_DEPENDENCY_SATISFIED_STATUS, MAX_DELAY_SECONDS } from "./Config";
 import { writeJsonAtomic } from "./AtomicFile";
+import {
+  PROCESSED_COMMENTS_MARKER_NONE,
+  PROCESSED_COMMENTS_MARKER_PATTERN,
+  PROCESSED_COMMENTS_MARKER_PREFIX,
+  PROCESSED_COMMENTS_MARKER_SUFFIX,
+  isPlannerValidationError,
+  splitCommentIntoParts,
+} from "./CommentSplitter";
 import type { AgentSchedulingSnapshot } from "./AgentNote";
 import { FinalizationStore } from "./FinalizationStore";
 import { createCliAgent } from "./clients/CliAgentRegistry";
@@ -192,14 +200,8 @@ const ADJUSTMENT_FAILURE_NOTE =
 // after the adjustment budget, or during the finalization retry backoff) is
 // re-triggered on a later poll instead of being masked by the summary. The
 // marker is an invisible HTML comment and the state lives in the Planner
-// comment itself, which makes the rule stateless and restart-safe.
-const PROCESSED_COMMENTS_MARKER_NONE = "none";
-const PROCESSED_COMMENTS_MARKER_PREFIX = "<!-- agent:processed-comments=";
-const PROCESSED_COMMENTS_MARKER_SUFFIX = " -->";
-// Anchored at the very end of the text: any content after the marker means
-// it is not a watermark (a user quoting a summary never disables pickup).
-const PROCESSED_COMMENTS_MARKER_PATTERN =
-  /<!-- agent:processed-comments=([^\s>]+) -->$/;
+// comment itself, which makes the rule stateless and restart-safe. When a
+// long comment is split, the marker stays at the very end of the last part.
 
 /**
  * Sanitizes a Planner attachment file name for a safe local write: only the
@@ -1447,6 +1449,15 @@ export class Agent {
       }
       if (this.finalizationStore.has(task.id)) {
         // The CLI execution succeeded; only the Planner finalization failed.
+        if (isPlannerValidationError(error)) {
+          // A validation 400 is permanent: drop the record instead of
+          // retrying it forever.
+          await this.finalizationStore.delete(task.id);
+          logger.error(
+            `Failed to finalize completed task '${task.title}' (${task.id}): Planner permanently rejected the finalization (HTTP 400), dropped the pending record: ${message}`,
+          );
+          return;
+        }
         // The retry is scheduled with an exponential backoff.
         await this.finalizationStore.scheduleRetry(task.id);
         const record = this.finalizationStore.get(task.id);
@@ -1728,13 +1739,15 @@ export class Agent {
     if (!record.commentPosted) {
       // The duplicate check only runs on a retry or after a restart: the
       // first in-process attempt posts unconditionally (the request count of
-      // the happy path is unchanged).
+      // the happy path is unchanged). A long summary is split into ordered
+      // parts; each part is posted separately so a retry detects the parts
+      // already posted and sends only the missing ones.
       const checkingDuplicate = record.attempts > 0 || record.resumed;
       const existing = checkingDuplicate ? await fetchCurrent() : null;
       if (checkingDuplicate && existing === null) {
         return await dropMissing("the summary was not posted");
       }
-      let alreadyPosted = false;
+      let missingParts: string[];
       if (existing !== null) {
         const agentUserId = await this.resolveAgentUserId();
         if (agentUserId === null) {
@@ -1743,21 +1756,39 @@ export class Agent {
             "cannot resolve the agent user to check for an already posted summary",
           );
         }
-        alreadyPosted = hasMatchingSummaryComment(
+        missingParts = missingSummaryParts(
           existing.comments,
           record.summary,
           agentUserId,
           record.runStartedAt - COMMENT_MATCH_CLOCK_SKEW_MS,
         );
+      } else {
+        missingParts = splitCommentIntoParts(record.summary);
       }
-      if (alreadyPosted) {
+      if (missingParts.length === 0) {
         await this.finalizationStore.markCommentPosted(taskId);
         logger.info(
           `Task '${record.title}' (${taskId}): the summary comment is already present, it is not posted again`,
         );
       } else {
-        await this.planner.addTaskComment(taskId, record.summary);
-        await this.finalizationStore.markCommentPosted(taskId);
+        try {
+          for (const part of missingParts) {
+            await this.planner.addTaskComment(taskId, part);
+          }
+          await this.finalizationStore.markCommentPosted(taskId);
+        } catch (error) {
+          if (!isPlannerValidationError(error)) {
+            throw error;
+          }
+          // A validation 400 is permanent: retrying it would stall the task
+          // forever. The last-resort truncation guard already ran in
+          // PlannerClient; mark the comment as handled and move on to the
+          // end-status update instead of spinning.
+          logger.error(
+            `Task '${record.title}' (${taskId}): the summary comment was permanently rejected by Planner (HTTP 400), it is not retried: ${(error as Error).message}`,
+          );
+          await this.finalizationStore.markCommentPosted(taskId);
+        }
       }
     }
     if (record.statusEnd === null) {
@@ -1807,6 +1838,15 @@ export class Agent {
               : `Task '${record.title}' (${taskId}) finalized on retry and moved to status '${record.statusEnd}'`,
         );
       } catch (error) {
+        if (isPlannerValidationError(error)) {
+          // A validation 400 never succeeds on retry: drop the record
+          // instead of backing off and failing forever.
+          await this.finalizationStore.delete(taskId);
+          logger.error(
+            `Task '${record.title}' (${taskId}) finalization permanently rejected by Planner (HTTP 400), dropped the pending record: ${(error as Error).message}`,
+          );
+          continue;
+        }
         await this.finalizationStore.scheduleRetry(taskId);
         logger.error(
           `Failed to finalize completed task '${record.title}' (${taskId}) (attempt ${record.attempts}, retry scheduled): ${(error as Error).message}`,
@@ -2691,24 +2731,50 @@ export function parseProcessedCommentsMarker(text: string): string | null {
   return match ? match[1] : null;
 }
 
-// Whether the agent already posted this exact summary since the given time.
-// Used on a finalization retry: the previous POST may have been applied even
-// though its response was lost, so an identical agent-authored comment
-// created after the run started proves the summary is already there. An
-// unparseable dateCreated counts as a match (text and author already match).
+// The parts of a summary that are not yet posted on the task by the agent
+// since the given time. A part is matched exactly against the agent-authored
+// comments created after the run started (an unparseable dateCreated counts
+// as a match: text and author already match). The split is deterministic and
+// each part carries its unique "(part i/N)" header, so a retry or a restart
+// between two parts posts only the missing ones and never duplicates. A
+// single-part summary keeps the historical exact-match behavior.
+export function missingSummaryParts(
+  comments: PlannerTaskComment[],
+  summary: string,
+  agentUserId: string,
+  sinceMs: number,
+): string[] {
+  const postedTexts = new Set(
+    comments
+      .filter((comment) => {
+        if (comment.userId !== agentUserId) {
+          return false;
+        }
+        const created = Date.parse(comment.dateCreated);
+        return Number.isNaN(created) || created >= sinceMs;
+      })
+      .map((comment) => comment.text),
+  );
+  return splitCommentIntoParts(summary).filter(
+    (part) => !postedTexts.has(part),
+  );
+}
+
+// Whether the agent already posted this exact summary (all its parts) since
+// the given time. Used on a finalization retry: the previous POST may have
+// been applied even though its response was lost, so an identical
+// agent-authored comment created after the run started proves the summary is
+// already there. An unparseable dateCreated counts as a match (text and
+// author already match).
 export function hasMatchingSummaryComment(
   comments: PlannerTaskComment[],
   summary: string,
   agentUserId: string,
   sinceMs: number,
 ): boolean {
-  return comments.some((comment) => {
-    if (comment.text !== summary || comment.userId !== agentUserId) {
-      return false;
-    }
-    const created = Date.parse(comment.dateCreated);
-    return Number.isNaN(created) || created >= sinceMs;
-  });
+  return (
+    missingSummaryParts(comments, summary, agentUserId, sinceMs).length === 0
+  );
 }
 
 // Whether a comment-triggered action must pick the task up now: zero
