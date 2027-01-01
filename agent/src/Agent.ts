@@ -57,6 +57,90 @@ const logger = OTelLogger().createModuleLogger("agent");
 const AGENT_NOTES_MARKER =
   "<!-- AGENT-NOTES: the content below is maintained by the planner agent. Do not remove this marker. -->";
 
+// Hard cap (characters) of the Agent Notes section kept in the task brief.
+// The task prompt asks the model for a few KB; this guard trims the oldest
+// run sections when a run overshoots.
+const AGENT_NOTES_MAX_CHARS = 10000;
+const AGENT_NOTES_DEFAULT_BODY = "\n\n## Agent Notes\n";
+const AGENT_NOTES_TRUNCATION_NOTE =
+  "_Older Agent Notes sections were trimmed to keep this document bounded; the newest state is kept below._";
+
+// Compacts the Agent Notes section of the task brief to at most maxChars
+// characters: the body is split into markdown heading blocks and the oldest
+// blocks are dropped first, so the last block (the latest state) is always
+// kept. Idempotent: a compacted notes string is returned unchanged.
+export function compactAgentNotes(
+  notes: string,
+  maxChars: number = AGENT_NOTES_MAX_CHARS,
+): string {
+  if (notes.length <= maxChars) {
+    return notes;
+  }
+  const prefix = "\n\n## Agent Notes\n\n";
+  const headingMatch = /^## Agent Notes[ \t]*$/m.exec(notes);
+  let body: string;
+  if (headingMatch !== null) {
+    const before = notes.slice(0, headingMatch.index);
+    const after = notes.slice(headingMatch.index + headingMatch[0].length);
+    // Unexpected non-whitespace text before the heading is kept in the body.
+    body = before.trim().length > 0 ? before + after : after;
+  } else {
+    body = notes;
+  }
+
+  const blocks: string[] = [];
+  let current: string[] = [];
+  const pushBlock = (): void => {
+    const block = current.join("\n").trim();
+    if (block.length > 0) {
+      blocks.push(block);
+    }
+    current = [];
+  };
+  for (const line of body.split("\n")) {
+    if (/^#{2,6}[ \t]+\S/.test(line)) {
+      pushBlock();
+      if (/^## Agent Notes[ \t]*$/.test(line)) {
+        continue;
+      }
+      current.push(line);
+    } else {
+      current.push(line);
+    }
+  }
+  pushBlock();
+  if (blocks.length === 0) {
+    return AGENT_NOTES_DEFAULT_BODY;
+  }
+
+  const available = maxChars - (prefix.length + AGENT_NOTES_TRUNCATION_NOTE.length + 2);
+  if (available <= 0) {
+    return notes.slice(0, Math.max(0, maxChars));
+  }
+  const kept = blocks.slice();
+  let dropped = false;
+  while (kept.length > 1 && kept.join("\n\n").length > available) {
+    kept.shift();
+    dropped = true;
+  }
+  let truncated = false;
+  if (kept.length === 1 && kept[0].length > available) {
+    const suffix = "\n\n… [truncated]";
+    const cut = Math.max(0, available - suffix.length);
+    kept[0] = kept[0].slice(0, cut).trimEnd() + suffix;
+    truncated = true;
+  }
+  if (!dropped && !truncated) {
+    return prefix + kept.join("\n\n");
+  }
+  return (
+    prefix +
+    AGENT_NOTES_TRUNCATION_NOTE +
+    "\n\n" +
+    kept.join("\n\n")
+  );
+}
+
 // Refresh period of the heartbeat file the Kubernetes probes check.
 const HEARTBEAT_INTERVAL_MS = 30000;
 
@@ -2158,7 +2242,7 @@ export class Agent {
   ): Promise<void> {
     // Preserve the agent notes from previous runs; the task brief (description,
     // comments and attachments) is always refreshed with the latest Planner content.
-    let agentNotes = "\n\n## Agent Notes\n";
+    let agentNotes = AGENT_NOTES_DEFAULT_BODY;
     if (await fse.pathExists(notesFile)) {
       const existing = await fse.readFile(notesFile, "utf8");
       // The notes file embeds the previous brief, including the user
@@ -2169,12 +2253,17 @@ export class Agent {
         agentNotes = existing.slice(markerIndex + AGENT_NOTES_MARKER.length);
       }
     }
+    agentNotes = compactAgentNotes(agentNotes);
 
+    const agentUserId = this.agentUserId;
     const comments = task.comments
-      .map(
-        (comment) =>
-          `- **${comment.userName || comment.userId}** (${comment.dateCreated}): ${comment.text}`,
-      )
+      .map((comment) => {
+        const author = comment.userName || comment.userId;
+        if (agentUserId !== null && comment.userId === agentUserId) {
+          return `- **${author}** (${comment.dateCreated}): *(agent comment omitted from the brief — see the Agent Notes section)*`;
+        }
+        return `- **${author}** (${comment.dateCreated}): ${comment.text}`;
+      })
       .join("\n");
     const attachmentOutcomes = await this.downloadAttachments(task);
     // One line per attachment: unsafe names are always reported as skipped,
